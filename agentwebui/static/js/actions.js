@@ -28,8 +28,8 @@ export async function loadChats() {
     const chats = await api('/api/chats');
     const chat = store.get().chat;
     const fresh = chat && chats.find((c) => c.id === chat.id);
-    const patch = fresh && (fresh.title !== chat.title || fresh.pinned !== chat.pinned || fresh.archived !== chat.archived || fresh.project_id !== chat.project_id)
-      ? { chats, chat: { ...chat, title: fresh.title, pinned: fresh.pinned, archived: fresh.archived, project_id: fresh.project_id } } : { chats };
+    const patch = fresh && (fresh.session_id !== chat.session_id || fresh.title !== chat.title || fresh.pinned !== chat.pinned || fresh.archived !== chat.archived || fresh.project_id !== chat.project_id)
+      ? { chats, chat: { ...chat, session_id: fresh.session_id, title: fresh.title, pinned: fresh.pinned, archived: fresh.archived, project_id: fresh.project_id } } : { chats };
     store.set(patch);
   }
   catch (e) { if (e.status !== 401) store.set({ offline: e.status === 0 }); }
@@ -437,7 +437,7 @@ export async function deleteChat(id) {
   } catch (e) { toast(e.message); }
 }
 
-// Markdown or JSON of the thread on screen, downloaded by the browser.
+// Markdown, HTML or JSON of the thread on screen, downloaded by the browser.
 export async function exportChat(id, format) {
   try {
     const chat = store.get().chat?.id === id ? store.get().chat : await api(`/api/chats/${id}`);
@@ -448,6 +448,26 @@ export async function exportChat(id, format) {
       return;
     }
     const who = describeTarget(chatTarget(chat))?.name || chat.target;
+    if (format === 'html') {
+      const doc = document.implementation.createHTMLDocument(chat.title || 'Chat');
+      const charset = doc.createElement('meta');
+      charset.setAttribute('charset', 'utf-8');
+      doc.head.prepend(charset);
+      const add = (tag, text, parent = doc.body) => {
+        const node = doc.createElement(tag);
+        node.textContent = text;
+        parent.append(node);
+      };
+      add('style', 'body{max-width:760px;margin:auto;padding:24px;font:16px/1.6 system-ui;overflow-wrap:anywhere}pre{white-space:pre-wrap;font:inherit}h2{border-top:1px solid #aaa;padding-top:1em;font-size:1em}', doc.head);
+      add('h1', doc.title);
+      for (const m of chat.messages) {
+        if (m.role === 'note') continue;
+        add('h2', (m.role === 'user' ? 'You' : who) + ' · ' + new Date(m.created_at * 1000).toLocaleString());
+        add('pre', m.content || '');
+      }
+      saveFile(name + '.html', '<!doctype html>' + doc.documentElement.outerHTML, 'text/html;charset=utf-8');
+      return;
+    }
     const lines = [`# ${chat.title || 'Chat'}`, '', `_${who} · ${new Date(chat.created_at * 1000).toLocaleString()}_`, ''];
     for (const m of chat.messages) {
       if (m.role === 'note') continue;

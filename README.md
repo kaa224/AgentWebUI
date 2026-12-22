@@ -73,6 +73,23 @@ unless you pick a font other than Geist.
 | **Notifications** | In-app and browser notifications when a reply finishes, fails or waits for you, and an optional webhook (Slack, Teams, ntfy, …) that works with every tab closed. |
 | **Your brand** | Name, logo, greeting, theme and accent from `.env`; the page installs as an app on a phone or desktop. |
 
+## Codex sessions
+
+On a personal instance with a configured `AGENT_CODEX_COMMAND`, set `CODEX_HISTORY=true` in `.env` and restart.
+Anyone with page access can search the Codex history of the service account under `$CODEX_HOME/sessions`
+(default `~/.codex/sessions`) within the shared working folders. Codex stores its own logs independently of
+AgentWebUI. Deleting a chat or using a temporary chat does not delete the underlying Codex records.
+
+**Codex sessions** searches titles, UUIDs, folders and user/assistant text. The first text search can take a few
+seconds. The in-memory index skips lines over 8 MiB. Preview shows the last 40 messages, up to 6,000 characters
+each. Activity lists up to 200 task and tool events without arguments or results. Handoff prepares the most
+recent six excerpts for review and manual copying. Missing folders are preview-only.
+
+Resume opens the original UUID through ACP and links one chat without sending a prompt. Read older messages in
+the preview. A successful load can report message replay separately. A failed Codex load or mismatched ID
+blocks sending. Recognized quota errors save a checkpoint with the request and session identifiers in the
+reply. Continue manually after the reset. HTML export saves the visible conversation text as a standalone page.
+
 ## Choose how to run it
 
 | Where | Good for | You need |

@@ -42,6 +42,8 @@ export function Sidebar({ drawer = false }) {
     <div class="side-group" style="margin-top: 6px">
       <button class=${cx('nav', route.name === 'home' && 'on')} style="color: var(--tx)" aria-current=${route.name === 'home' ? 'page' : undefined}
         onClick=${() => { close(); newChat(undefined, { project: null }); }}><${Icon} name="new-chat" /><span class="t">New chat</span><span class="kbd">${mod}N</span></button>
+      ${config?.codex_history && html`<button class="nav" onClick=${() => { close(); store.set({ overlay: { type: 'codex' } }); }}>
+        <${Icon} name="agent" /><span class="t">Codex sessions</span></button>`}
       <button class="nav" onClick=${() => { close(); openPalette(); }}><${Icon} name="search" /><span class="t">Search</span><span class="kbd">${mod}K</span></button>
     </div>
     <div class="side-group" style="margin-top: 10px">

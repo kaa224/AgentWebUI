@@ -146,6 +146,7 @@ class Session:
         self.models = models  # AGENT_<ID>_MODELS: when set, the model choices offered, in this order
         self.turn: Turn | None = None
         self.loading = False
+        self.replayed = False
         self.fresh = True  # no prompt sent yet in this session
         self.modes: dict[str, Any] | None = None  # {"current": id, "available": [{id, name, description}]}
         self.config: list[dict[str, Any]] | None = None  # the agent's configOptions, as received
@@ -314,7 +315,7 @@ class AgentProcess:
 
     @property
     def busy(self) -> bool:
-        return any(session.turn is not None for session in self.sessions.values())
+        return any(session.loading or session.turn is not None for session in self.sessions.values())
 
     async def start(self) -> None:
         async with self.lock:
@@ -407,7 +408,10 @@ class AgentProcess:
         await self.start()
         assert self.rpc
         self.last_used = time.monotonic()
+        strict = self.spec.id == "codex" and bool(session_id)
         if session_id in self.sessions:
+            if self.sessions[session_id].loading:
+                raise AgentError("Session is still loading. Try again shortly.")
             return session_id, self.sessions[session_id], False
         params = {"cwd": cwd, "mcpServers": []}
         if session_id and self.capabilities.get("loadSession"):
@@ -416,15 +420,22 @@ class AgentProcess:
             self.sessions[session_id] = session
             try:
                 loaded = await self.rpc.request("session/load", {"sessionId": session_id, **params}) or {}
+                if strict and loaded.get("sessionId", session_id) != session_id:
+                    raise AgentError("Codex returned a different session ID. Nothing was sent.")
                 session.set_modes(loaded.get("modes"))
                 session.set_options(loaded)
                 session.fresh = False
                 self._cache(session)
                 return session_id, session, False
-            except (RpcError, TimeoutError):
-                self.sessions.pop(session_id, None)
+            except (RpcError, TimeoutError) as exc:
+                if strict:
+                    raise AgentError(f"Cannot restore Codex {session_id}. Nothing was sent. {exc}") from None
             finally:
                 session.loading = False
+                if session.fresh:
+                    self.sessions.pop(session_id, None)
+        if strict:
+            raise AgentError("This agent cannot restore Codex sessions. Nothing was sent.")
         try:
             result = await self.rpc.request("session/new", params)
         except (RpcError, TimeoutError) as exc:
@@ -561,6 +572,8 @@ class AgentProcess:
                 if len(self.early) > 20:
                     del self.early[next(iter(self.early))]
             return
+        if session.loading and kind in ("agent_message_chunk", "user_message_chunk"):
+            session.replayed = True
         if kind == "current_mode_update" and session.modes is not None:
             session.modes["current"] = str(update.get("currentModeId") or session.modes["current"])
             if session.turn:

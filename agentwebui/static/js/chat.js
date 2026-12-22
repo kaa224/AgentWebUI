@@ -45,6 +45,8 @@ export function ChatScreen() {
         <div class="messages" ref=${scroller} onScroll=${onScroll} aria-busy=${!!live?.running}>
           <div class="column">
             ${chat.loading && html`<div class="skeleton"><span></span><span></span><span style="width: 40%"></span></div>`}
+            ${!messages.length && chat.target === 'codex' && chat.session_id && html`
+              <${NoteLine} text=${'Codex · ' + chat.session_id + ' · See Codex sessions for prior messages.'} />`}
             ${messages.map((m, i) => (m.role === 'note' ? html`<${NoteLine} key=${m.id} text=${m.content} />`
               : m.role === 'user'
               ? html`<${UserMessage} key=${m.id} chat=${chat} message=${m} running=${!!live?.running} />`
@@ -121,12 +123,16 @@ function ChatHeader({ chat, live }) {
     ${titleMenu.open && html`<${Menu} anchor=${titleMenu.ref} onClose=${titleMenu.close} label="Chat" width=${210}>${titleItems}<//>`}
     ${exportMenu.open && html`<${Menu} anchor=${exportMenu.ref} onClose=${exportMenu.close} label="Export" width=${220} align="end">
       <${MenuItem} icon="file-text" onClick=${() => exportChat(chat.id, 'md')}>Markdown (.md)<//>
+      <${MenuItem} icon="export" onClick=${() => exportChat(chat.id, 'html')}>HTML (.html)<//>
       <${MenuItem} icon="workspace" onClick=${() => exportChat(chat.id, 'json')}>JSON (.json)<//>
     <//>`}
     ${more.open && html`<${Menu} anchor=${more.ref} onClose=${more.close} label="More actions" width=${230} align="end">
       <${MenuItem} icon="gauge" onClick=${() => toggleInspector('context')}>Context panel<//>
       <${MenuItem} icon="attach" onClick=${() => toggleInspector('files')}>Files in this chat<//>
       ${!isAgent && html`<${MenuItem} icon="settings" onClick=${() => toggleInspector('controls')}>Chat controls<//>`}
+      ${config?.codex_history && chat.target === 'codex' && !chat.temporary && html`
+        <${MenuItem} icon="agent" onClick=${() => store.set({ overlay: { type: 'codex', id: chat.session_id } })}>Codex session<//>`}
+      <${MenuItem} icon="export" onClick=${() => exportChat(chat.id, 'html')}>Export as HTML<//>
       <${MenuItem} icon="export" onClick=${() => exportChat(chat.id, 'md')}>Export as Markdown<//>
       <${MenuSep} />
       ${titleItems}

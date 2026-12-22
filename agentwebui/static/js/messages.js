@@ -116,6 +116,8 @@ export function Reply({ chat, message, live, last }) {
       })}
       ${running && html`<${Working} parts=${parts} chat=${chat} live=${live} />`}
       ${error && html`<${Failure} chat=${chat} error=${error} last=${last} />`}
+      ${meta.checkpoint && html`<div class="stopped"><span>Quota reached · checkpoint saved · ${meta.checkpoint.session || 'local chat'}</span>
+        ${last && html`<button class="btn" onClick=${() => send('Resume the interrupted request. Check what already completed before taking further action. Do not repeat external operations with an unknown outcome.')}>Continue after reset</button>`}</div>`}
       ${stopped && html`<div class="stopped"><span class="stopped-pill"><span></span>Stopped</span>
         ${last && html`<button class="btn" onClick=${() => send('Continue.')}>Continue</button>
         <button class="btn btn-g" onClick=${() => retry(chat.id)}>Regenerate</button>`}</div>`}

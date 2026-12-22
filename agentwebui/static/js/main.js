@@ -1,6 +1,7 @@
 // Boot, layout and global keys. The page opens straight into chat; a password, when set in .env, comes first.
 import { html, render, useEffect, store, useStore, local, cx, api } from './lib.js';
 import { applyPrefs, loadPrefs, loadChatPrefs } from './prefs.js';
+import { CodexHistory } from './history.js';
 import { Sidebar, Rail } from './sidebar.js';
 import { Home } from './home.js';
 import { ChatScreen } from './chat.js';
@@ -25,6 +26,7 @@ function Overlay() {
   const close = () => store.set({ overlay: null });
   switch (overlay.type) {
     case 'picker': return html`<${ModelPicker} ...${overlay} onClose=${close} />`;
+    case 'codex': return html`<${CodexHistory} initial=${overlay.id} onClose=${close} />`;
     case 'palette': return html`<${Palette} onClose=${close} />`;
     case 'shortcuts': return html`<${Shortcuts} onClose=${close} />`;
     case 'confirm': return html`<${Confirm} ...${overlay} onClose=${close} />`;

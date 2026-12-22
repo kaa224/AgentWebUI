@@ -556,3 +556,13 @@ a.crumb-root:hover { background: var(--bg-hover); color: var(--tx); }
   .prose.streaming .md::after, .prose.streaming li::after, .prose.streaming p::after { animation: none !important; }
   .skeleton span { animation: none; }
 }
+
+.codex-history { display:flex; flex-direction:column; gap:12px; padding:16px; max-height:88dvh; overflow-wrap:anywhere; }
+.history-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.history-bar [aria-pressed=true] { background:var(--ac-soft); color:var(--ac-tx); }
+.history-scroll { overflow:auto; min-height:0; overscroll-behavior:contain; }
+.history-input { background:var(--bg-input); color:var(--tx); border:1px solid var(--line-2); padding:10px; border-radius:8px; min-height:38px; }
+.history-row, .codex-history section { display:block; padding:12px 8px; width:100%; text-align:left; border-bottom:1px solid var(--line); }
+.history-row:hover { background:var(--bg-hover); }
+.codex-history small { display:block; margin-top:4px; color:var(--tx-2); font-size:12px; }
+.codex-history pre { white-space:pre-wrap; font:inherit; line-height:1.55; margin:6px 0; }
