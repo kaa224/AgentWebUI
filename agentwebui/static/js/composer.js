@@ -22,6 +22,49 @@ export function TargetButton({ value, onClick, big }) {
   </button>`;
 }
 
+// Keep the native selection (including Copy) until the user chooses to quote it.
+function QuoteSelection({ onQuote }) {
+  const [quote, setQuote] = useState(null);
+  useEffect(() => {
+    const update = () => {
+      const selection = window.getSelection();
+      if (!selection?.rangeCount || selection.isCollapsed) return setQuote(null);
+      const range = selection.getRangeAt(0);
+      const node = range.commonAncestorContainer;
+      const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      const block = element?.closest('.messages .msg-ai .msg-body > .prose .md, .messages .msg-ai .msg-body > .prose pre');
+      if (!block) return setQuote(null);
+      const text = selection.toString().trim();
+      if (!text) return setQuote(null);
+      const bounds = block.closest('.messages').getBoundingClientRect();
+      const rect = range.getBoundingClientRect();
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return setQuote(null);
+      const above = rect.top - 48;
+      const below = rect.bottom + 10;
+      const preferBelow = matchMedia('(pointer: coarse)').matches || above < bounds.top;
+      const y = preferBelow && below + 38 <= bounds.bottom ? below : Math.max(bounds.top, above);
+      setQuote({ text, x: rect.left + rect.width / 2, y });
+    };
+    const dismiss = (e) => { if (e.key === 'Escape') setQuote(null); };
+    document.addEventListener('selectionchange', update);
+    document.addEventListener('keydown', dismiss);
+    window.addEventListener('scroll', update, true);
+    window.addEventListener('resize', update);
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      document.removeEventListener('keydown', dismiss);
+      window.removeEventListener('scroll', update, true);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+  if (!quote) return null;
+  return html`<button type="button" class="btn btn-p quote-selection" lang="ru"
+    style=${{ left: `clamp(100px, ${quote.x}px, 100vw - 100px)`, top: quote.y }}
+    onPointerDown=${e => e.preventDefault()}
+    onClick=${() => { window.getSelection()?.removeAllRanges(); setQuote(null); onQuote(quote.text); }}>
+    Цитировать в чате</button>`;
+}
+
 export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAgentConfig, project, onProject, temporary, big = false, live }) {
   const { config, prefs, projects } = useStore((s) => ({ config: s.config, prefs: s.chatPrefs, projects: s.projects }));
   const [text, setText] = useState(() => (chat ? '' : store.get().draftText || ''));
@@ -60,6 +103,21 @@ export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAg
     };
   }, []);
   useEffect(() => { if (!chat) store.set({ draftText: text }); }, [text]);
+
+  function appendQuote(selected) {
+    const block = selected.split(/\r?\n/).map(line => '> ' + line).join('\n');
+    setText(current => {
+      const gap = !current || current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+      return current + gap + block + '\n\n';
+    });
+    area.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      const el = area.current;
+      if (!el) return;
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.scrollTop = el.scrollHeight;
+    });
+  }
 
   async function attachFiles(list) {
     for (const file of list) {
@@ -126,6 +184,7 @@ export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAg
   return html`<div class=${cx('composer', big && 'big', dragging && 'dragging')}
     onDragOver=${(e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); setDragging(true); } }}
     onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }} onDrop=${onDrop}>
+    ${chat && html`<${QuoteSelection} onQuote=${appendQuote} />`}
     ${dragging && html`<div class="drop-hint"><${Icon} name="upload" size=${20} /><b>Drop files to attach</b><span>Up to ${config?.upload_mb || 25} MB each · images, PDFs, text and code</span></div>`}
     ${isAgent && html`<${AgentBar} chat=${chat} info=${info} cwd=${cwd} onCwd=${onCwd} live=${live} onPick=${pickTarget} draft=${agentConfig} onDraft=${onAgentConfig} />`}
     ${(files.length > 0 || busy.length > 0) && html`<div style="padding: 10px 12px 0"><${Attachments} files=${files} busy=${busy} onRemove=${(id) => setFiles(files.filter((f) => f.id !== id))} /></div>`}
