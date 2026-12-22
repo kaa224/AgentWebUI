@@ -17,6 +17,9 @@ sessions: dict[str, str] = {}
 state: dict[str, dict] = {}  # per session: model, effort, fast
 quota_state = {"reads": 0, "notified": False}
 EFFORTS = {"opus": ["low", "high", "max"], "sonnet": ["low", "high"]}
+EFFORT_ID = "reasoning_effort" if os.environ.get("FAKE_CODEX") else "effort"
+if EFFORT_ID == "reasoning_effort":
+    EFFORTS["opus"].append("medium")
 
 
 def options(session: str) -> list:
@@ -27,7 +30,7 @@ def options(session: str) -> list:
         {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current["model"],
          "options": [{"value": "opus", "name": "Opus", "description": "Most capable"},
                      {"value": "sonnet", "name": "Sonnet", "description": "Fast"}]},
-        {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+        {"id": EFFORT_ID, "name": "Effort", "category": "thought_level", "type": "select",
          "currentValue": current["effort"],
          "options": [{"value": e, "name": e.title()} for e in EFFORTS[current["model"]]]},
         {"id": "fast", "name": "Fast mode", "type": "boolean", "currentValue": current["fast"]},
@@ -123,7 +126,7 @@ def main() -> None:
                 current["model"] = params["value"]
                 if current["effort"] not in EFFORTS[current["model"]]:
                     current["effort"] = "high"
-            elif params["configId"] == "effort":
+            elif params["configId"] == EFFORT_ID:
                 current["effort"] = params["value"]
             elif params["configId"] == "fast":
                 current["fast"] = params["value"]

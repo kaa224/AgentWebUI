@@ -243,6 +243,9 @@ async function follow(id, response) {
 // Send a message. A new chat is created first from the home screen's choices (target, folder, the agent's
 // model and options, project, temporary). `edit` sends a new version of an earlier message.
 export async function send(text, { target, cwd, files = [], config, project, temporary, edit } = {}) {
+  if (savingSelection) {
+    try { await savingSelection; } catch { return false; }
+  }
   const state = store.get();
   let chat = state.chat;
   try {
@@ -334,6 +337,30 @@ export async function setMode(chatId, mode) {
 // --- the agent's model, effort and toggles ---
 export const optionChoices = (option) => (option.options || []).flatMap((o) => (o.options ? o.options : [o]));
 export const choiceName = (option) => optionChoices(option).find((c) => c.value === option.currentValue)?.name || String(option.currentValue);
+
+// A send immediately after a menu click must wait for the server to accept the choice.
+let savingSelection;
+export async function selectCodex(agent, chatId, model, id, value) {
+  if (savingSelection) return;
+  const path = chatId ? `/api/chats/${chatId}/config` : `/api/agents/${agent.id}/provider`;
+  const body = { provider: agent.provider.current, model, id, value };
+  savingSelection = api(path, { method: 'POST', body });
+  try {
+    const result = await savingSelection;
+    const { config, chat } = store.get();
+    const update = { config: { ...config, agents: config.agents.map((a) => (
+      a.id === agent.id ? { ...a, options: result.options } : a)) } };
+    if (chatId && chat?.id === chatId) {
+      const { model, reasoning_effort } = result.selection;
+      update.chat = { ...chat, config: { ...chat.config, model, reasoning_effort },
+        agent: { ...chat.agent, config: result.config } };
+      setLive(chatId, { config: undefined });
+    }
+    store.set(update);
+    toast(`Saved for the next request and Codex CLI · ${result.selection.reasoning_effort}`);
+  } catch (e) { toast(e.message); }
+  finally { savingSelection = null; }
+}
 
 export async function setConfig(chatId, option, value) {
   const chat = store.get().chat;

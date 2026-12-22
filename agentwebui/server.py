@@ -20,6 +20,7 @@ import aiohttp
 from aiohttp import web
 
 from . import __version__, workspace
+from .codex_settings import CodexSettings, SelectionError
 from .acp import AgentError, AgentProcess, Agents, Session, choices_of, restrict_models
 from .balances import Balances
 from .config import Agent, Settings, is_loopback
@@ -50,6 +51,7 @@ the file's text."""
 AGENT_FILES = "A path to a file in your working folder works as well, so after you create an image, chart or \
 document, show it with ![name](path) or offer it with [name](path)."
 
+CODEX = web.AppKey("codex_settings", CodexSettings)
 SETTINGS = web.AppKey("settings", Settings)
 STORE = web.AppKey("store", Store)
 TEMP = web.AppKey("temp", Store)
@@ -72,6 +74,11 @@ def create_app(settings: Settings) -> web.Application:
     if settings.codex_history and settings.agent("codex"):
         app[HISTORY] = History(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), settings)
     app[STORE] = Store(settings.data_dir / "chats.db")
+    if settings.codex_settings_api:
+        agent = settings.agent("codex")
+        if not settings.password or not agent or len(agent.provider_command) != 1:
+            raise ValueError("Codex settings sync requires authentication and a local provider helper")
+        app[CODEX] = CodexSettings(settings.codex_settings_api, agent.provider_command[0], app[STORE])
     app[TEMP] = Store(":memory:")  # temporary chats: never written to disk, gone on restart
     app[AGENTS] = Agents(settings.agents, settings.agent_idle_minutes)
     for process in app[AGENTS].processes.values():
@@ -284,6 +291,8 @@ async def guard(request: web.Request, handler):
             return _error(401, "sign in first")
     try:
         return await handler(request)
+    except SelectionError as exc:
+        return _error(409, str(exc))
     except workspace.WorkspaceError as exc:
         return _error(exc.status, str(exc))
 
@@ -399,6 +408,12 @@ async def logout(request: web.Request) -> web.Response:
     return response
 
 
+def _defaults(app: web.Application, agent_id: str, options: list | None) -> list | None:
+    if agent_id == "codex" and CODEX in app:
+        return app[CODEX].options(options, app[CODEX].current())
+    return options
+
+
 async def config(request: web.Request) -> web.Response:
     settings = request.app[SETTINGS]
     agents = request.app[AGENTS]
@@ -409,7 +424,8 @@ async def config(request: web.Request) -> web.Response:
     for a in settings.agents:
         agent_rows.append({
             "id": a.id, "name": a.name, "cwd": a.cwd, "command": " ".join(a.command), "model": a.model,
-            "running": agents.get(a.id).running, "options": store.agent_options(a.id),
+            "running": agents.get(a.id).running, "options": _defaults(request.app, a.id, store.agent_options(a.id)),
+            "syncEffort": a.id == "codex" and CODEX in request.app,
             "quota": agents.get(a.id).quota, "quotaStale": agents.get(a.id).quota_stale,
             "provider": await _agent_provider(a),
         })
@@ -455,7 +471,8 @@ async def agent_options(request: web.Request) -> web.Response:
     assert process is not None
     cached = store.agent_options(agent.id)
     if cached is not None and not request.query.get("refresh"):
-        return web.json_response({"options": cached, "quota": process.quota,
+        return web.json_response({"options": _defaults(request.app, agent.id, cached),
+                                  "quota": process.quota,
                                   "quotaStale": process.quota_stale})
     try:
         _, session, _ = await process.open(agent.cwd if os.path.isdir(agent.cwd) else settings.workspace)
@@ -463,8 +480,51 @@ async def agent_options(request: web.Request) -> web.Response:
         return _error(502, str(exc))
     options = session.config or []
     store.set_agent_options(agent.id, options)
-    return web.json_response({"options": options, "quota": process.quota,
+    return web.json_response({"options": _defaults(request.app, agent.id, options),
+                              "quota": process.quota,
                               "quotaStale": process.quota_stale})
+
+
+async def _select_codex(request: web.Request, body: dict, chat_id: str = "") -> web.Response:
+    """Save a draft or next-turn choice without mutating any running ACP session."""
+    app = request.app
+    if app[SETTINGS].lock_model:
+        return _error(403, "this agent's model is set by the server")
+    process = app[AGENTS].get("codex")
+    sync = app[CODEX]
+    async with process.lock:
+        current = sync.current()
+        if body.get("provider") != current["provider"]:
+            raise SelectionError("Provider changed. Reload before choosing an effort.")
+        store = _store(app, chat_id)
+        chat = store.get_chat(chat_id) if chat_id else None
+        if chat_id and not chat:
+            return _error(404, "no such chat")
+        session = process.sessions.get(chat["session_id"]) if chat else None
+        options = (session.config if session else None) or app[STORE].agent_options("codex") or []
+        key, value = body.get("id"), body.get("value")
+        model = value if key == "model" else body.get("model")
+        expected = chat["config"].get("model", current["model"]) if chat else current["model"]
+        if key == "reasoning_effort" and model != expected:
+            raise SelectionError("Model changed. Reload before choosing an effort.")
+        models = next((choices_of(o) for o in options if o["id"] == "model"), [])
+        if not isinstance(value, str) or model not in [c["value"] for c in models]:
+            return _error(422, "Model unavailable. Refresh the model list.")
+        if (key == "reasoning_effort" and session
+                and (session.option("model") or {}).get("currentValue") == model):
+            option = session.option(key)
+            if not option or value not in {c["value"] for c in choices_of(option)}:
+                raise SelectionError("This effort is unavailable in the current session. Refresh the model list.")
+        if key == "model" and chat_id in app[TURNS]:
+            return _error(409, "change the model after this reply")
+        selected = sync.select(current["provider"], current["provider"], model,
+                               value if key == "reasoning_effort" else None)
+        if chat:
+            values = dict(chat["config"], model=model, reasoning_effort=selected["reasoning_effort"])
+            store.update_chat(chat_id, touch=False, config=values)
+            options = _overlay(options, values)
+        return web.json_response({"config": sync.options(options, selected), "selection": selected,
+                                  "options": sync.options(app[STORE].agent_options("codex"), selected)})
 
 
 async def switch_agent_provider(request: web.Request) -> web.Response:
@@ -476,6 +536,9 @@ async def switch_agent_provider(request: web.Request) -> web.Response:
     if not agent.provider_command:
         return _error(409, "this agent has no provider switcher configured")
     body = await _body(request)
+    sync = request.app.get(CODEX) if agent.id == "codex" else None
+    if sync and body.get("id") in ("model", "reasoning_effort"):
+        return await _select_codex(request, body)
     provider_id = body.get("provider")
     if not isinstance(provider_id, str) or not provider_id.strip() or len(provider_id) > 80:
         return _error(422, "provider must name one of the agent's providers")
@@ -483,17 +546,23 @@ async def switch_agent_provider(request: web.Request) -> web.Response:
     process = request.app[AGENTS].get(agent.id)
     assert process is not None
     async with process.lock:
-        if process.busy:
-            return _error(409, "stop the running reply before switching provider")
         try:
             before = await read_provider_state(agent)
         except ProviderSwitchError as exc:
             return _error(502, str(exc))
+        # Check after the last await so a turn starting during the state read is protected too.
+        if process.busy or (sync and any(
+                (_store(request.app, cid).get_chat(cid) or {}).get("target") == agent.id
+                for cid in request.app[TURNS])):
+            return _error(409, "stop the running reply before switching provider")
         if provider_id not in {option["id"] for option in before["providers"]}:
             return _error(422, "unknown provider")
         if provider_id != before["current"]:
             try:
-                await switch_provider(agent, provider_id)
+                if sync:
+                    sync.select(before["current"], provider_id)
+                else:
+                    await switch_provider(agent, provider_id)
             except ProviderSwitchError as exc:
                 return _error(502, str(exc))
             await process.stop()
@@ -629,6 +698,10 @@ async def create_chat(request: web.Request) -> web.Response:
             return _error(403, f"{cwd} is outside the folders this server shares (FILES_ROOTS)")
         raw = body.get("config")
         chat_config = {str(k): v for k, v in raw.items() if isinstance(v, (str, bool))} if isinstance(raw, dict) else {}
+        if target == "codex" and CODEX in request.app:
+            # Browser drafts from older versions may contain another provider's values.
+            current = request.app[CODEX].current()
+            chat_config.update(model=current["model"], reasoning_effort=current["reasoning_effort"])
         if settings.lock_model:
             chat_config = {k: v for k, v in chat_config.items() if not _is_model_option(store.agent_options(agent.id), k)}
         if agent.model and "model" not in chat_config:
@@ -669,6 +742,13 @@ async def get_chat(request: web.Request) -> web.Response:
         state = process.state(chat["session_id"]) if process else None
         if state is not None and state["config"] is None:
             state["config"] = _overlay(request.app[STORE].agent_options(chat["target"]), chat["config"])
+        if state and chat["target"] == "codex" and CODEX in request.app:
+            sync = request.app[CODEX]
+            selected = sync.current()
+            for key in ("model", "reasoning_effort"):
+                if key in chat["config"]:
+                    selected[key] = chat["config"][key]
+            state["config"] = sync.options(state["config"], selected)
         body["agent"] = state
     return web.json_response(body)
 
@@ -743,8 +823,8 @@ def _attachments(app: web.Application, raw: Any) -> list[dict[str, Any]]:
 
 async def send_message(request: web.Request) -> web.StreamResponse:
     """Send a message. With `edit`, it is a new version of that earlier message: the thread forks there."""
-    chat = _chat_or_404(request)
     body = await _body(request)
+    chat = _chat_or_404(request)
     text = str(body.get("text") or "").strip()
     files = _attachments(request.app, body.get("files"))
     if not text and not files:
@@ -823,10 +903,12 @@ async def set_config(request: web.Request) -> web.Response:
     chat = _chat_or_404(request)
     if chat["kind"] != "agent":
         return _error(422, "only an agent chat has agent options")
-    if chat["id"] in request.app[TURNS]:
-        return _error(409, "change it after this reply")
     body = await _body(request)
     config_id, value = str(body.get("id") or ""), body.get("value")
+    if chat["target"] == "codex" and CODEX in request.app and config_id in ("model", "reasoning_effort"):
+        return await _select_codex(request, body, chat["id"])
+    if chat["id"] in request.app[TURNS]:
+        return _error(409, "change it after this reply")
     if not isinstance(value, (str, bool)):
         return _error(422, "the value must be text or true/false")
     store = _store(request.app, chat["id"])
@@ -844,7 +926,11 @@ async def set_config(request: web.Request) -> web.Response:
             return _error(422, str(exc))
         except AgentError as exc:
             return _error(409, str(exc))
-        values = {o["id"]: o["currentValue"] for o in options if o.get("category") != "mode"}
+        if chat["target"] == "codex" and CODEX in request.app:
+            values[config_id] = value
+            options = _overlay(options, values)
+        else:
+            values = {o["id"]: o["currentValue"] for o in options if o.get("category") != "mode"}
     else:
         cached = request.app[STORE].agent_options(chat["target"]) or []
         option = next((o for o in cached if o["id"] == config_id), None)
@@ -1240,7 +1326,7 @@ async def _apply_config(process: AgentProcess, session_id: str, session: Session
             turn.emit("notice", text=f"{wanted[key]} isn’t available any more; using {name}.")
             changed.pop(key, None)
             changed[option["id"]] = current["currentValue"]
-    if changed != wanted:
+    if changed != wanted and (store.get_chat(chat["id"]) or {}).get("config") == wanted:
         store.update_chat(chat["id"], touch=False, config=changed)
 
 
@@ -1258,8 +1344,14 @@ def _model_label(session: Session) -> str:
 
 async def _run(app: web.Application, chat: dict[str, Any], message: dict[str, Any], turn: Turn) -> None:
     store, meta = _store(app, chat["id"]), {}
-    chat = store.get_chat(chat["id"]) or chat  # the model may have changed since the request was read
+    sync = app.get(CODEX) if chat["target"] == "codex" else None
     try:
+        if sync:
+            current = sync.current()
+            chat["config"].setdefault("model", current["model"])
+            chat["config"].setdefault("reasoning_effort", current["reasoning_effort"])
+        else:
+            chat = store.get_chat(chat["id"]) or chat
         if chat["kind"] == "model":
             meta["model"] = chat["target"]
             history = [{"role": m["role"], "content": _model_content(app, m) if m["role"] == "user" else m["content"]}
@@ -1285,6 +1377,11 @@ async def _run(app: web.Application, chat: dict[str, Any], message: dict[str, An
             if lost:
                 turn.emit("notice", text=f"{process.spec.name} restarted and does not remember the earlier messages.")
             await _apply_config(process, session_id, session, chat, store, turn)
+            if sync:
+                for key in ("model", "reasoning_effort"):
+                    if (session.option(key) or {}).get("currentValue") != chat["config"][key]:
+                        raise AgentError("This session cannot use the selected model or effort. "
+                                         "Choose a supported option and retry. Nothing was sent.")
             if process.quota is not None:
                 turn.emit("quota", quota=process.quota)
             if session.modes:

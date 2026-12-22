@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS agent_options (
     options TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS codex_efforts (
+    provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT,
+    UNIQUE (provider, model)
+);
 CREATE TABLE IF NOT EXISTS agent_quota (
     agent_id TEXT PRIMARY KEY,
     quota TEXT NOT NULL,
@@ -284,6 +288,19 @@ class Store:
 
     def clear_agent_options(self, agent_id: str) -> None:
         self.db.execute("DELETE FROM agent_options WHERE agent_id = ?", (agent_id,))
+
+    def remember_codex(self, provider: str, model: str, effort: str | None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO codex_efforts VALUES (?, ?, ?)", (provider, model, effort))
+
+    def last_codex_model(self, provider: str) -> str | None:
+        row = self.db.execute("SELECT model FROM codex_efforts WHERE provider=? ORDER BY rowid DESC LIMIT 1",
+                              (provider,)).fetchone()
+        return row[0] if row else None
+
+    def codex_effort(self, provider: str, model: str) -> str | None:
+        row = self.db.execute("SELECT effort FROM codex_efforts WHERE provider=? AND model=?",
+                              (provider, model)).fetchone()
+        return row[0] if row else None
 
     def agent_quota(self, agent_id: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT quota FROM agent_quota WHERE agent_id = ?", (agent_id,)).fetchone()

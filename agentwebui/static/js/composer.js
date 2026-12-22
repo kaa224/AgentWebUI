@@ -4,7 +4,7 @@ import { Icon } from './icons.js';
 import { Logo, targetLogo, agentLogo, modelLogo } from './logos.js';
 import { Menu, MenuItem, MenuHead, MenuSep, useToggle } from './ui.js';
 import {
-  send, stop, describeTarget, openPicker, setMode, setConfig, loadAgentOptions, switchAgentProvider,
+  send, stop, describeTarget, openPicker, setMode, setConfig, selectCodex, loadAgentOptions, switchAgentProvider,
   upload, optionChoices, choiceName,
 } from './actions.js';
 import { Attachments } from './messages.js';
@@ -233,9 +233,15 @@ export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAg
 // What the model menu lists: the chat's live options, or for a new chat the agent's cached ones with the draft
 // choices on top.
 function agentOptions(chat, live, agent, draft) {
-  if (chat) return live?.config || chat.agent?.config || null;
+  if (chat) {
+    const options = live?.config || chat.agent?.config || null;
+    if (!agent?.syncEffort) return options;
+    return options?.map((o) => o.id === 'reasoning_effort' && chat.config?.reasoning_effort
+      ? { ...o, currentValue: chat.config.reasoning_effort } : o);
+  }
   if (!agent?.options) return null;
   return agent.options.map((o) => {
+    if (agent.syncEffort && ['model', 'reasoning_effort'].includes(o.id)) return o;
     const value = draft?.[o.id];
     if (value === undefined) return o;
     if (o.type === 'boolean' ? typeof value === 'boolean' : optionChoices(o).some((c) => c.value === value)) return { ...o, currentValue: value };
@@ -294,7 +300,10 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
     }
   };
   const choose = (option, value) => {
-    if (chat) setConfig(chat.id, option, value);
+    if (agent?.syncEffort && ['model', 'reasoning_effort'].includes(option.id)) {
+      const model = options.find((o) => o.id === 'model')?.currentValue;
+      selectCodex(agent, chat?.id, model, option.id, value);
+    } else if (chat) setConfig(chat.id, option, value);
     else onDraft?.({ ...(draft || {}), [option.id]: value });
   };
   const chooseProvider = async (next) => {
@@ -317,7 +326,8 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
       </button>`}
     ${hasModel && html`<${Icon} name="chevron-right" size=${12} style="color: var(--tx-3)" />
       <button class=${cx('ab', modelMenu.open && 'on')} ref=${modelMenu.ref} aria-haspopup="menu" aria-expanded=${modelMenu.open} onClick=${openModels}
-        title=${running ? 'Change the model after this reply' : 'Model'} disabled=${running}>
+        title=${agent?.syncEffort ? 'Model and effort for the next request and Codex CLI' : 'Model'}
+        disabled=${switchingProvider || (running && !agent?.syncEffort)}>
         <${Logo} name=${modelMark(options)} size=${14} icon="model" />${options ? modelLabel(options) || 'Model' : 'Model'}<${Icon} name="chevron-down" size=${13} />
       </button>`}
     ${!config?.lock_folder && html`<${Icon} name="chevron-right" size=${12} style="color: var(--tx-3)" />
@@ -336,7 +346,7 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
       ${modes.available.map((m) => html`<${MenuItem} key=${m.id} radio checked=${m.id === modes.current} desc=${m.description || undefined}
         icon=${m.id === modes.current ? 'success' : 'waiting'} onClick=${() => setMode(chat.id, m.id)}>${m.name}<//>`)}
     <//>`}
-    ${modelMenu.open && html`<${ModelMenu} anchor=${modelMenu.ref} onClose=${modelMenu.close} options=${options} probing=${probing} running=${running} onChoose=${choose} agent=${info.name} />`}
+    ${modelMenu.open && html`<${ModelMenu} anchor=${modelMenu.ref} onClose=${modelMenu.close} options=${options} probing=${probing} running=${running} syncEffort=${agent?.syncEffort} onChoose=${choose} agent=${info.name} />`}
     ${providerMenu.open && provider?.providers.length > 0 && html`<${Menu} anchor=${providerMenu.ref} onClose=${providerMenu.close} label="Provider" width=${300} up=${true}>
       <${MenuHead}>Provider for new chats<//>
       ${provider.providers.map((option) => html`<${MenuItem} key=${option.id} radio checked=${option.id === provider.current}
@@ -348,7 +358,7 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
   </div>`;
 }
 
-function ModelMenu({ anchor, onClose, options, probing, running, onChoose, agent }) {
+function ModelMenu({ anchor, onClose, options, probing, running, syncEffort, onChoose, agent }) {
   const [find, setFind] = useState('');
   if (probing || !options) {
     return html`<${Menu} anchor=${anchor} onClose=${onClose} label="Model" width=${300} up=${true}>
@@ -360,8 +370,10 @@ function ModelMenu({ anchor, onClose, options, probing, running, onChoose, agent
   const toggles = shown.filter((o) => o.type === 'boolean');
   const needle = find.trim().toLowerCase();
   return html`<${Menu} anchor=${anchor} onClose=${onClose} label="Model" width=${340} up=${true} class="model-menu">
-    ${running && html`<div class="mh">Change the model after this reply</div>`}
+    ${syncEffort ? html`<div class="mh">Effort applies to the next request and new Codex CLI runs.</div>`
+      : running && html`<div class="mh">Change the model after this reply</div>`}
     ${selects.map((option, si) => {
+      const effort = syncEffort && option.id === 'reasoning_effort';
       const many = optionChoices(option).length > 8;
       const groups = (option.options || []).some((o) => o.options) ? option.options : [{ name: '', options: option.options || [] }];
       return html`<div key=${option.id}>
@@ -372,8 +384,8 @@ function ModelMenu({ anchor, onClose, options, probing, running, onChoose, agent
         ${groups.map((g) => html`<div key=${g.name}>
           ${g.name && html`<div class="mh" style="padding-top: 4px">${g.name}</div>`}
           ${g.options.filter((c) => !needle || option.category !== 'model' || `${c.name} ${c.value}`.toLowerCase().includes(needle)).map((c) => html`<${MenuItem} key=${c.value}
-            radio checked=${c.value === option.currentValue} desc=${c.description || undefined} disabled=${running}
-            onClick=${() => c.value !== option.currentValue && onChoose(option, c.value)}>${c.name}<//>`)}
+            radio checked=${c.value === option.currentValue} desc=${c.description || undefined} disabled=${running && !effort}
+            onClick=${() => (effort || c.value !== option.currentValue) && onChoose(option, c.value)}>${c.name}<//>`)}
         </div>`)}
       </div>`;
     })}
