@@ -21,6 +21,7 @@ from aiohttp import web
 
 from . import __version__, workspace
 from .acp import AgentError, AgentProcess, Agents, Session, choices_of, restrict_models
+from .balances import Balances
 from .config import Agent, Settings, is_loopback
 from .history import History, QUOTA_ERROR
 from .provider_switch import ProviderSwitchError, read_provider_state, switch_provider
@@ -57,6 +58,7 @@ AGENTS = web.AppKey("agents", Agents)
 HISTORY = web.AppKey("history", History)
 TURNS = web.AppKey("turns", dict)
 TOKEN = web.AppKey("token", str)
+BALANCES = web.AppKey("balances", Balances)
 HTTP = web.AppKey("http", aiohttp.ClientSession)
 LOGINS = web.AppKey("logins", dict)
 ASSETS = web.AppKey("assets", str)
@@ -65,6 +67,7 @@ EMBEDS = web.AppKey("embeds", dict)  # nonce → expiry of every /embed link alr
 
 def create_app(settings: Settings) -> web.Application:
     app = web.Application(middlewares=[guard], client_max_size=(settings.upload_mb * 4 // 3 + 2) * 1024 * 1024)
+    app[BALANCES] = Balances()
     app[SETTINGS] = settings
     if settings.codex_history and settings.agent("codex"):
         app[HISTORY] = History(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), settings)
@@ -102,6 +105,7 @@ def create_app(settings: Settings) -> web.Application:
         web.get("/api/config", config),
         web.get("/api/agents/{id}/options", agent_options),
         web.post("/api/agents/{id}/provider", switch_agent_provider),
+        web.get("/api/agents/codex/balances", codex_balances),
         web.get("/api/agents/{id}/quota", agent_quota),
         web.post("/api/codex/search", codex_sessions),
         web.post("/api/codex/preview", codex_sessions),
@@ -496,6 +500,18 @@ async def switch_agent_provider(request: web.Request) -> web.Response:
             request.app[STORE].clear_agent_options(agent.id)
             request.app[TEMP].clear_agent_options(agent.id)
     return web.json_response({"provider": await _agent_provider(agent)})
+
+
+async def codex_balances(request: web.Request) -> web.Response:
+    agent = request.app[SETTINGS].agent("codex")
+    if not agent or not agent.provider_command:
+        return _error(404, "no Codex provider menu")
+    state = await _agent_provider(agent)
+    if not state or state.get("error"):
+        return _error(502, "provider list unavailable")
+    ids = [p["id"] for p in state["providers"]]
+    rows = await request.app[BALANCES].read(request.app[HTTP], ids, request.query.get("refresh") == "1")
+    return web.json_response(rows, headers={"Cache-Control": "no-store"})
 
 
 async def agent_quota(request: web.Request) -> web.Response:

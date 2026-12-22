@@ -382,6 +382,13 @@ An agent can offer a provider menu with `AGENT_<ID>_PROVIDER`: point it at a com
 for new chats. The menu sits in the agent bar. Switching restarts the agent and opens a new chat; existing chats
 stay on the provider they were created with. Agents without the setting show no menu.
 
+With the Codex provider menu enabled, the sidebar shows the remaining OpenAI quota from the signed-in Codex
+CLI, Polza's available RUB balance and DeepSeek's total balance by currency. The server reads
+`POLZA_API_KEY` and `DEEPSEEK_API_KEY` from its process environment. Only providers listed by the picker
+are queried. All signed-in users of this installation can see these account summaries. Qwen Token Plan links
+to its usage console. The panel refreshes every two minutes while visible. Manual refresh shares a 15-second
+cache across tabs. No model calls are made.
+
 ### How `.env` is read
 
 - **One `KEY=value` per line.** Lines starting with `#` are comments, `export KEY=value` works, and a value may be

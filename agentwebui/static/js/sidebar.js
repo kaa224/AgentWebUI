@@ -4,6 +4,7 @@ import { html, useState, useRef, useEffect, store, useStore, cx, dayGroup, navig
 import { Icon } from './icons.js';
 import { Logo, targetLogo } from './logos.js';
 import { BrandLogo } from './brand.js';
+import { Balances } from './balances.js';
 import { Menu, MenuItem, MenuSep, confirm, useToggle } from './ui.js';
 import { renameChat, deleteChat, openPalette, openPicker, toggleSidebar, newChat, pinChat, archiveChat, cloneChat, exportChat } from './actions.js';
 import { startInProject } from './projects.js';
@@ -28,6 +29,7 @@ export function Sidebar({ drawer = false }) {
   }
   const current = route.name === 'chat' ? route.id : null;
   const agents = config?.agents || [];
+  const provider = agents.find((a) => a.id === 'codex')?.provider;
   const brand = config?.brand || {};
   const toggleProject = (id) => { const next = { ...open, [id]: !open[id] }; setOpen(next); local.set('openProjects', next); };
   const row = (chat) => html`<${ChatRow} key=${chat.id} chat=${chat} on=${chat.id === current} live=${live[chat.id]} go=${() => go(`#/c/${chat.id}`)} />`;
@@ -74,6 +76,7 @@ export function Sidebar({ drawer = false }) {
         ${groups.map((g) => html`<div key=${g.name}><div class="lbl">${g.name}</div>${g.chats.map(row)}</div>`)}
         ${archived.length > 0 && html`<button class="nav" style="margin-top: 8px; color: var(--tx-3)" onClick=${() => setShowArchived(true)}><${Icon} name="archive" /><span class="t">Archived</span><span class="count">${archived.length}</span></button>`}`}
     </div>
+    ${provider?.providers?.length > 0 && html`<${Balances} provider=${provider} />`}
     <${Account} />
   </aside>`;
 }
