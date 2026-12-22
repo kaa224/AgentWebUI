@@ -3,7 +3,8 @@
 Models:  PROVIDER_<ID>_URL, PROVIDER_<ID>_KEY, PROVIDER_<ID>_MODELS (comma list; else asked from <url>/models),
          PROVIDER_<ID>_NAME, PROVIDER_<ID>_LOCAL (true or false: whether its models are local, in place of the check)
 Agents:  AGENT_<ID>_COMMAND (an ACP agent's command line), AGENT_<ID>_NAME, AGENT_<ID>_CWD, AGENT_<ID>_MODEL,
-         AGENT_<ID>_MODELS (comma list; the only models the page offers for that agent)
+         AGENT_<ID>_MODELS (comma list; the only models the page offers for that agent),
+         AGENT_<ID>_PROVIDER (optional provider switcher command; see provider_switch.py)
 Files:   FILES_ROOTS (folders the file manager may open and agents may work in; else WORKSPACE_DIR and agent folders)
 A value may name another variable as ${NAME}, so keys can stay in the shell environment.
 """
@@ -43,6 +44,7 @@ class Agent:
     cwd: str
     model: str = ""  # the model a new chat starts on when the browser has no choice saved
     models: tuple[str, ...] = ()  # when set, the only models the page offers, whatever the agent lists
+    provider_command: tuple[str, ...] = ()  # optional `state` / `switch <id>` helper; empty: no switcher
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class Settings:
     files_roots: tuple[str, ...] = ()
     trust_proxy: bool = False
     notify_webhook: str = ""
+    codex_history: bool = False
     rich_replies: bool = True
     upload_mb: int = 25
     brand_name: str = "AgentWebUI"
@@ -146,8 +149,10 @@ def load(env_file: Path | None = None, environ: dict[str, str] | None = None) ->
             if not command:
                 raise ConfigError(f"AGENT_{ident.upper()}_COMMAND is missing")
             models = tuple(m.strip() for m in values.get("MODELS", "").split(",") if m.strip())
+            provider_command = tuple(shlex.split(values.get("PROVIDER", "")))
             agents.append(Agent(ident, values.get("NAME") or ident, command,
-                                os.path.expanduser(values.get("CWD") or workspace), values.get("MODEL", ""), models))
+                                os.path.expanduser(values.get("CWD") or workspace), values.get("MODEL", ""), models,
+                                provider_command))
 
     try:
         port = int(env.get("PORT", "3000"))
@@ -164,6 +169,7 @@ def load(env_file: Path | None = None, environ: dict[str, str] | None = None) ->
         workspace=os.path.expanduser(workspace), agent_idle_minutes=idle,
         providers=tuple(providers), agents=tuple(agents), files_roots=roots,
         trust_proxy=_yes(env.get("TRUST_PROXY", "")), notify_webhook=env.get("NOTIFY_WEBHOOK", "").strip(),
+        codex_history=_yes(env.get("CODEX_HISTORY", "")),
         rich_replies=_yes(env.get("RICH_REPLIES", "true")), upload_mb=max(upload_mb, 1),
         brand_name=env.get("BRAND_NAME", "").strip()[:40] or "AgentWebUI", brand_logo=env.get("BRAND_LOGO", "").strip(),
         brand_greeting=env.get("BRAND_GREETING", "").strip()[:120], brand_accent=env.get("BRAND_ACCENT", "").strip(),

@@ -66,12 +66,29 @@ unless you pick a font other than Geist.
 | **Files in** | Attach images, PDFs, text and code with +, by dropping them on the message box, by pasting, from your phone's camera, or from the server's files. Models get them as message parts; agents as ACP `image`, `resource` and `resource_link` blocks. |
 | **Files and pictures out** | Images and files an agent sends appear in the chat. An image or file it writes in its folder and names in its reply (`![chart](chart.png)`) shows inline, and every file it changed is listed with a preview, View and Download. A model can hand you a file with a ```` ```file name="report.csv" ```` block; HTML and SVG code blocks have a Preview. |
 | **Pickers** | A model or agent can ask you to choose with a ```` ```choices ```` block: single, multiple, confirm, text, scale, number, date, searchable list, ranking, or several questions with a review step. Your answer goes back as your next message. |
-| **Agents** | The agent bar reads *agent › model › folder*, then the agent's mode. The model menu lists the agent's own models, effort and toggles (ACP `configOptions`); switch mid-chat, and the choice survives a restart. Type `/` for the agent's slash commands. |
+| **Agents** | The agent bar reads *agent › model › folder*, then the agent's mode. The model menu lists the agent's own models, effort and toggles (ACP `configOptions`); switch mid-chat, and the choice survives a restart. Type `/` for the agent's slash commands. When an agent reports an account quota, such as Codex does for ChatGPT, the agent bar shows what is left of each window and Context lists the reset times. It refreshes about once a minute while the page is open, even when no reply is running, and the last report stays visible as last known after a restart or provider change. |
 | **Projects** | A folder, a default agent or model, and standing instructions. Chats are grouped under it in the sidebar. |
 | **Files & Git** | Browse, view, edit, upload, rename and delete inside `FILES_ROOTS`; ⌘P go to file; search in files; `git` status, diff, commit, branch, pull, push and clone with the server's own Git sign-in. Start an agent chat in any folder. |
 | **Voice** | Dictate into the message box, have replies read aloud, or talk hands-free in voice mode. It is the browser's own speech: audio never reaches the server. |
 | **Notifications** | In-app and browser notifications when a reply finishes, fails or waits for you, and an optional webhook (Slack, Teams, ntfy, …) that works with every tab closed. |
 | **Your brand** | Name, logo, greeting, theme and accent from `.env`; the page installs as an app on a phone or desktop. |
+
+## Codex sessions
+
+On a personal instance with a configured `AGENT_CODEX_COMMAND`, set `CODEX_HISTORY=true` in `.env` and restart.
+Anyone with page access can search the Codex history of the service account under `$CODEX_HOME/sessions`
+(default `~/.codex/sessions`) within the shared working folders. Codex stores its own logs independently of
+AgentWebUI. Deleting a chat or using a temporary chat does not delete the underlying Codex records.
+
+**Codex sessions** searches titles, UUIDs, folders and user/assistant text. The first text search can take a few
+seconds. The in-memory index skips lines over 8 MiB. Preview shows the last 40 messages, up to 6,000 characters
+each. Activity lists up to 200 task and tool events without arguments or results. Handoff prepares the most
+recent six excerpts for review and manual copying. Missing folders are preview-only.
+
+Resume opens the original UUID through ACP and links one chat without sending a prompt. Read older messages in
+the preview. A successful load can report message replay separately. A failed Codex load or mismatched ID
+blocks sending. Recognized quota errors save a checkpoint with the request and session identifiers in the
+reply. Continue manually after the reset. HTML export saves the visible conversation text as a standalone page.
 
 ## Choose how to run it
 
@@ -359,6 +376,18 @@ Install each agent and sign it in as the user that runs AgentWebUI (`sudo -iu ag
 
 Agents change faster than this table: if one won't start, its own `--help` and docs win. The agent's error shows in
 the chat, and the server's log has the rest. Any other agent that speaks ACP over stdio works the same way.
+
+An agent can offer a provider menu with `AGENT_<ID>_PROVIDER`: point it at a command whose `state` prints
+`{"current": "<id>", "providers": [{"id": "<id>", "name": "<name>"}]}` and whose `switch <id>` changes the provider
+for new chats. The menu sits in the agent bar. Switching restarts the agent and opens a new chat; existing chats
+stay on the provider they were created with. Agents without the setting show no menu.
+
+With the Codex provider menu enabled, the sidebar shows the remaining OpenAI quota from the signed-in Codex
+CLI, Polza's available RUB balance and DeepSeek's total balance by currency. The server reads
+`POLZA_API_KEY` and `DEEPSEEK_API_KEY` from its process environment. Only providers listed by the picker
+are queried. All signed-in users of this installation can see these account summaries. Qwen Token Plan links
+to its usage console. The panel refreshes every two minutes while visible. Manual refresh shares a 15-second
+cache across tabs. No model calls are made.
 
 ### How `.env` is read
 

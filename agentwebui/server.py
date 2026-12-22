@@ -21,7 +21,10 @@ from aiohttp import web
 
 from . import __version__, workspace
 from .acp import AgentError, AgentProcess, Agents, Session, choices_of, restrict_models
-from .config import Settings, is_loopback
+from .balances import Balances
+from .config import Agent, Settings, is_loopback
+from .history import History, QUOTA_ERROR
+from .provider_switch import ProviderSwitchError, read_provider_state, switch_provider
 from .providers import ProviderError, Providers
 from .store import Store
 from .turns import Turn
@@ -52,8 +55,10 @@ STORE = web.AppKey("store", Store)
 TEMP = web.AppKey("temp", Store)
 PROVIDERS = web.AppKey("providers", Providers)
 AGENTS = web.AppKey("agents", Agents)
+HISTORY = web.AppKey("history", History)
 TURNS = web.AppKey("turns", dict)
 TOKEN = web.AppKey("token", str)
+BALANCES = web.AppKey("balances", Balances)
 HTTP = web.AppKey("http", aiohttp.ClientSession)
 LOGINS = web.AppKey("logins", dict)
 ASSETS = web.AppKey("assets", str)
@@ -62,12 +67,18 @@ EMBEDS = web.AppKey("embeds", dict)  # nonce → expiry of every /embed link alr
 
 def create_app(settings: Settings) -> web.Application:
     app = web.Application(middlewares=[guard], client_max_size=(settings.upload_mb * 4 // 3 + 2) * 1024 * 1024)
+    app[BALANCES] = Balances()
     app[SETTINGS] = settings
+    if settings.codex_history and settings.agent("codex"):
+        app[HISTORY] = History(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), settings)
     app[STORE] = Store(settings.data_dir / "chats.db")
     app[TEMP] = Store(":memory:")  # temporary chats: never written to disk, gone on restart
     app[AGENTS] = Agents(settings.agents, settings.agent_idle_minutes)
     for process in app[AGENTS].processes.values():
         process.on_options = app[STORE].set_agent_options
+        process.on_quota = app[STORE].set_agent_quota
+        process.quota = app[STORE].agent_quota(process.spec.id)
+        process.quota_stale = process.quota is not None
     for agent in settings.agents:
         # Options cached before AGENT_<ID>_MODELS changed still list the old models; everything cached after this
         # comes from a session, which applies the list itself.
@@ -93,6 +104,12 @@ def create_app(settings: Settings) -> web.Application:
         web.post("/api/logout", logout),
         web.get("/api/config", config),
         web.get("/api/agents/{id}/options", agent_options),
+        web.post("/api/agents/{id}/provider", switch_agent_provider),
+        web.get("/api/agents/codex/balances", codex_balances),
+        web.get("/api/agents/{id}/quota", agent_quota),
+        web.post("/api/codex/search", codex_sessions),
+        web.post("/api/codex/preview", codex_sessions),
+        web.post("/api/codex/resume", codex_sessions),
         web.get("/api/chats", list_chats),
         web.post("/api/chats", create_chat),
         web.get("/api/chats/{id}", get_chat),
@@ -388,12 +405,19 @@ async def config(request: web.Request) -> web.Response:
     store = request.app[STORE]
     if request.query.get("refresh"):
         request.app[PROVIDERS].forget()
+    agent_rows = []
+    for a in settings.agents:
+        agent_rows.append({
+            "id": a.id, "name": a.name, "cwd": a.cwd, "command": " ".join(a.command), "model": a.model,
+            "running": agents.get(a.id).running, "options": store.agent_options(a.id),
+            "quota": agents.get(a.id).quota, "quotaStale": agents.get(a.id).quota_stale,
+            "provider": await _agent_provider(a),
+        })
     return web.json_response({
         "models": await request.app[PROVIDERS].models(),
         "providers": await request.app[PROVIDERS].summary(),
-        "agents": [{"id": a.id, "name": a.name, "cwd": a.cwd, "command": " ".join(a.command), "model": a.model,
-                    "running": agents.get(a.id).running, "options": store.agent_options(a.id)}
-                   for a in settings.agents],
+        "agents": agent_rows,
+        "codex_history": HISTORY in request.app,
         "workspace": settings.workspace,
         "roots": workspace.roots(settings),
         "user_name": settings.user_name,
@@ -410,6 +434,16 @@ async def config(request: web.Request) -> web.Response:
     })
 
 
+async def _agent_provider(agent: Agent) -> dict[str, Any] | None:
+    if not agent.provider_command:
+        return None
+    try:
+        return await read_provider_state(agent)
+    except ProviderSwitchError as exc:
+        log.warning("provider state for agent %s: %s", agent.id, exc)
+        return {"current": None, "providers": [], "error": str(exc)}
+
+
 async def agent_options(request: web.Request) -> web.Response:
     """What an agent offers (models, effort, toggles). From the cache, or by starting it once and asking."""
     settings = request.app[SETTINGS]
@@ -417,24 +451,131 @@ async def agent_options(request: web.Request) -> web.Response:
     if agent is None:
         return _error(404, "no such agent")
     store = request.app[STORE]
-    cached = store.agent_options(agent.id)
-    if cached is not None and not request.query.get("refresh"):
-        return web.json_response({"options": cached})
     process = request.app[AGENTS].get(agent.id)
     assert process is not None
+    cached = store.agent_options(agent.id)
+    if cached is not None and not request.query.get("refresh"):
+        return web.json_response({"options": cached, "quota": process.quota,
+                                  "quotaStale": process.quota_stale})
     try:
         _, session, _ = await process.open(agent.cwd if os.path.isdir(agent.cwd) else settings.workspace)
     except AgentError as exc:
         return _error(502, str(exc))
     options = session.config or []
     store.set_agent_options(agent.id, options)
-    return web.json_response({"options": options})
+    return web.json_response({"options": options, "quota": process.quota,
+                              "quotaStale": process.quota_stale})
+
+
+async def switch_agent_provider(request: web.Request) -> web.Response:
+    """Switch the provider for new sessions, then drop the old agent and its cached model list."""
+    settings = request.app[SETTINGS]
+    agent = settings.agent(request.match_info["id"])
+    if agent is None:
+        return _error(404, "no such agent")
+    if not agent.provider_command:
+        return _error(409, "this agent has no provider switcher configured")
+    body = await _body(request)
+    provider_id = body.get("provider")
+    if not isinstance(provider_id, str) or not provider_id.strip() or len(provider_id) > 80:
+        return _error(422, "provider must name one of the agent's providers")
+    provider_id = provider_id.strip()
+    process = request.app[AGENTS].get(agent.id)
+    assert process is not None
+    async with process.lock:
+        if process.busy:
+            return _error(409, "stop the running reply before switching provider")
+        try:
+            before = await read_provider_state(agent)
+        except ProviderSwitchError as exc:
+            return _error(502, str(exc))
+        if provider_id not in {option["id"] for option in before["providers"]}:
+            return _error(422, "unknown provider")
+        if provider_id != before["current"]:
+            try:
+                await switch_provider(agent, provider_id)
+            except ProviderSwitchError as exc:
+                return _error(502, str(exc))
+            await process.stop()
+            request.app[STORE].clear_agent_options(agent.id)
+            request.app[TEMP].clear_agent_options(agent.id)
+    return web.json_response({"provider": await _agent_provider(agent)})
+
+
+async def codex_balances(request: web.Request) -> web.Response:
+    agent = request.app[SETTINGS].agent("codex")
+    if not agent or not agent.provider_command:
+        return _error(404, "no Codex provider menu")
+    state = await _agent_provider(agent)
+    if not state or state.get("error"):
+        return _error(502, "provider list unavailable")
+    ids = [p["id"] for p in state["providers"]]
+    rows = await request.app[BALANCES].read(request.app[HTTP], ids, request.query.get("refresh") == "1")
+    return web.json_response(rows, headers={"Cache-Control": "no-store"})
+
+
+async def agent_quota(request: web.Request) -> web.Response:
+    """The last reported quota; with ?refresh=1, ask the agent for a fresh report first."""
+    settings = request.app[SETTINGS]
+    agent = settings.agent(request.match_info["id"])
+    if agent is None:
+        return _error(404, "no such agent")
+    process = request.app[AGENTS].get(agent.id)
+    assert process is not None
+    if request.query.get("refresh"):
+        was_running = process.running
+        try:
+            await process.start()
+        except AgentError as exc:
+            return _error(502, str(exc))
+        if was_running:
+            await process.refresh_quota()
+        process.last_used = time.monotonic()
+    return web.json_response({"quota": process.quota, "quotaStale": process.quota_stale})
 
 
 def _live(app: web.Application, chat: dict[str, Any]) -> dict[str, Any]:
     turn = app[TURNS].get(chat["id"])
     return {**chat, "running": turn is not None, "waiting": bool(turn and turn.waiting),
             "temporary": chat["id"].startswith("t")}
+
+
+async def codex_sessions(request: web.Request) -> web.Response:
+    history = request.app.get(HISTORY)
+    if not history:
+        return _error(404, "Codex history is disabled")
+    body = await _body(request)
+    sid = str(body.get("id", ""))
+    headers = {"Cache-Control": "no-store"}
+    if request.path.endswith("/search"):
+        items = await asyncio.to_thread(history.search, str(body.get("query", ""))[:200])
+        temporary = {c["session_id"] for c in request.app[TEMP].list_chats()}
+        return web.json_response([item for item in items if item["id"] not in temporary], headers=headers)
+    if len(sid) != 36:
+        return _error(422, "Invalid Codex session ID")
+    item = await asyncio.to_thread(history.detail, sid)
+    if not item or any(c["session_id"] == sid for c in request.app[TEMP].list_chats()):
+        return _error(404, "Session unavailable in the shared folders")
+    if request.path.endswith("/preview"):
+        return web.json_response(item, headers=headers)
+    if not item["available"]:
+        return _error(409, "The original working folder is missing")
+    app, store = request.app, request.app[STORE]
+    process = app[AGENTS].get("codex")
+    try:
+        _, session, _ = await process.open(item["cwd"], sid)
+    except AgentError as exc:
+        return _error(409, str(exc))
+    if session.turn or session.loading:
+        return _error(409, "Codex is still working in this session")
+    chat = next((c for c in store.list_chats() if c["kind"] == "agent" and c["target"] == "codex"
+                 and c["session_id"] == sid), None)
+    if chat and chat["id"] in app[TURNS]:
+        return _error(409, "Codex is still working in this session")
+    if not chat:
+        chat = store.create_chat("agent", "codex", item["cwd"], item["title"])
+        store.update_chat(chat["id"], session_id=sid)
+    return web.json_response({"id": chat["id"], "session_id": sid, "replayed": session.replayed}, headers=headers)
 
 
 async def list_chats(request: web.Request) -> web.Response:
@@ -1144,6 +1285,8 @@ async def _run(app: web.Application, chat: dict[str, Any], message: dict[str, An
             if lost:
                 turn.emit("notice", text=f"{process.spec.name} restarted and does not remember the earlier messages.")
             await _apply_config(process, session_id, session, chat, store, turn)
+            if process.quota is not None:
+                turn.emit("quota", quota=process.quota)
             if session.modes:
                 turn.emit("modes", modes=session.modes)
             if session.config is not None:
@@ -1170,6 +1313,9 @@ async def _run(app: web.Application, chat: dict[str, Any], message: dict[str, An
     finally:
         if turn.cancelled:
             meta["stop_reason"] = "cancelled"
+        if chat["kind"] == "agent" and chat["target"] == "codex" and QUOTA_ERROR.search(meta.get("error", "")):
+            meta["checkpoint"] = {"session": chat["session_id"], "user_message": message["id"],
+                                  "time": time.time(), "cwd": chat["cwd"]}
         meta["seconds"] = turn.seconds
         reply = store.add_message(chat["id"], "assistant", turn.text, turn.parts, meta, parent=message["id"])
         app[TURNS].pop(chat["id"], None)

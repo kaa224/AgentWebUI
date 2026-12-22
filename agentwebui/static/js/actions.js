@@ -28,8 +28,8 @@ export async function loadChats() {
     const chats = await api('/api/chats');
     const chat = store.get().chat;
     const fresh = chat && chats.find((c) => c.id === chat.id);
-    const patch = fresh && (fresh.title !== chat.title || fresh.pinned !== chat.pinned || fresh.archived !== chat.archived || fresh.project_id !== chat.project_id)
-      ? { chats, chat: { ...chat, title: fresh.title, pinned: fresh.pinned, archived: fresh.archived, project_id: fresh.project_id } } : { chats };
+    const patch = fresh && (fresh.session_id !== chat.session_id || fresh.title !== chat.title || fresh.pinned !== chat.pinned || fresh.archived !== chat.archived || fresh.project_id !== chat.project_id)
+      ? { chats, chat: { ...chat, session_id: fresh.session_id, title: fresh.title, pinned: fresh.pinned, archived: fresh.archived, project_id: fresh.project_id } } : { chats };
     store.set(patch);
   }
   catch (e) { if (e.status !== 401) store.set({ offline: e.status === 0 }); }
@@ -129,6 +129,13 @@ function setLive(id, patch) {
   store.set((s) => ({ live: { ...s.live, [id]: { ...(s.live[id] || { parts: [] }), ...patch } } }));
 }
 
+function rememberQuota(agentId, quota, stale = false) {
+  const config = store.get().config;
+  if (!agentId || !config?.agents?.some((agent) => agent.id === agentId)) return;
+  store.set({ config: { ...config, agents: config.agents.map((agent) => (
+    agent.id === agentId ? { ...agent, quota, quotaStale: stale } : agent)) } });
+}
+
 function upsert(parts, part) {
   const i = parts.findIndex((p) => p.type === part.type && p.id === part.id);
   if (i < 0) return [...parts, part];
@@ -163,6 +170,8 @@ function fold(live, event) {
       return { ...live, config: event.config, modes: event.modes || live.modes };
     case 'commands':
       return { ...live, commands: event.commands };
+    case 'quota':
+      return { ...live, quota: event.quota, quotaStale: false };
     case 'error':
       return { ...live, error: event.message };
     default:
@@ -177,12 +186,15 @@ function agentState(chat, live) {
   if (live.modes) next.modes = live.modes;
   if (live.config) next.config = live.config;
   if (live.commands) next.commands = live.commands;
+  if (live.quota !== undefined) { next.quota = live.quota; next.quotaStale = false; }
   return next;
 }
 
 async function follow(id, response) {
   let queue = [];
   let scheduled = false;
+  const known = store.get().chat?.id === id ? store.get().chat : store.get().chats.find((chat) => chat.id === id);
+  const quotaAgentId = known?.kind === 'agent' ? known.target : null;
   const flush = () => {
     scheduled = false;
     const events = queue;
@@ -202,6 +214,7 @@ async function follow(id, response) {
         live = { ...live, running: false, waiting: false, following: false };
       } else {
         live = fold(live, event);
+        if (event.type === 'quota' && quotaAgentId) rememberQuota(quotaAgentId, event.quota);
       }
     }
     setLive(id, live);
@@ -349,10 +362,36 @@ export async function setConfig(chatId, option, value) {
 
 // The options an agent offers, before any chat with it exists (the server starts it once and remembers).
 export async function loadAgentOptions(agentId, refresh = false) {
-  const { options } = await api(`/api/agents/${agentId}/options${refresh ? '?refresh=1' : ''}`);
+  const { options, quota, quotaStale } = await api(`/api/agents/${agentId}/options${refresh ? '?refresh=1' : ''}`);
   const config = store.get().config;
-  store.set({ config: { ...config, agents: config.agents.map((a) => (a.id === agentId ? { ...a, options } : a)) } });
+  store.set({ config: { ...config, agents: config.agents.map((a) => (
+    a.id === agentId ? { ...a, options, quota, quotaStale: !!quotaStale } : a)) } });
   return options;
+}
+
+export async function switchAgentProvider(agentId, providerId) {
+  const result = await api(`/api/agents/${agentId}/provider`, { method: 'POST', body: { provider: providerId } });
+  local.set(`agentConfig:${agentId}`, null);
+  await loadConfig();
+  try { await loadAgentOptions(agentId, true); } catch { /* the model menu retries when opened */ }
+  const { chat } = store.get();
+  if (chat?.kind === 'agent' && chat.target === agentId) {
+    const cwd = chat.cwd;
+    if (cwd) store.set({ draftCwd: cwd });
+    newChat(`agent:${agentId}`, { temporary: !!chat.temporary, project: chat.project_id || null });
+    toast('Provider switched. A new chat is ready.');
+  } else {
+    const name = result?.provider?.providers?.find((p) => p.id === providerId)?.name || providerId;
+    toast(`Provider switched to ${name}.`);
+  }
+  return result;
+}
+
+export async function refreshAgentQuota(agentId) {
+  try {
+    const { quota, quotaStale } = await api(`/api/agents/${agentId}/quota?refresh=1`);
+    rememberQuota(agentId, quota, !!quotaStale);
+  } catch { /* keep showing the last known snapshot */ }
 }
 
 export async function switchModel(chatId, target) {
@@ -398,7 +437,7 @@ export async function deleteChat(id) {
   } catch (e) { toast(e.message); }
 }
 
-// Markdown or JSON of the thread on screen, downloaded by the browser.
+// Markdown, HTML or JSON of the thread on screen, downloaded by the browser.
 export async function exportChat(id, format) {
   try {
     const chat = store.get().chat?.id === id ? store.get().chat : await api(`/api/chats/${id}`);
@@ -409,6 +448,26 @@ export async function exportChat(id, format) {
       return;
     }
     const who = describeTarget(chatTarget(chat))?.name || chat.target;
+    if (format === 'html') {
+      const doc = document.implementation.createHTMLDocument(chat.title || 'Chat');
+      const charset = doc.createElement('meta');
+      charset.setAttribute('charset', 'utf-8');
+      doc.head.prepend(charset);
+      const add = (tag, text, parent = doc.body) => {
+        const node = doc.createElement(tag);
+        node.textContent = text;
+        parent.append(node);
+      };
+      add('style', 'body{max-width:760px;margin:auto;padding:24px;font:16px/1.6 system-ui;overflow-wrap:anywhere}pre{white-space:pre-wrap;font:inherit}h2{border-top:1px solid #aaa;padding-top:1em;font-size:1em}', doc.head);
+      add('h1', doc.title);
+      for (const m of chat.messages) {
+        if (m.role === 'note') continue;
+        add('h2', (m.role === 'user' ? 'You' : who) + ' · ' + new Date(m.created_at * 1000).toLocaleString());
+        add('pre', m.content || '');
+      }
+      saveFile(name + '.html', '<!doctype html>' + doc.documentElement.outerHTML, 'text/html;charset=utf-8');
+      return;
+    }
     const lines = [`# ${chat.title || 'Chat'}`, '', `_${who} · ${new Date(chat.created_at * 1000).toLocaleString()}_`, ''];
     for (const m of chat.messages) {
       if (m.role === 'note') continue;

@@ -3,8 +3,12 @@ import { html, useState, useRef, useEffect, useLayoutEffect, store, useStore, cx
 import { Icon } from './icons.js';
 import { Logo, targetLogo, agentLogo, modelLogo } from './logos.js';
 import { Menu, MenuItem, MenuHead, MenuSep, useToggle } from './ui.js';
-import { send, stop, describeTarget, openPicker, setMode, setConfig, loadAgentOptions, upload, optionChoices, choiceName } from './actions.js';
+import {
+  send, stop, describeTarget, openPicker, setMode, setConfig, loadAgentOptions, switchAgentProvider,
+  upload, optionChoices, choiceName,
+} from './actions.js';
 import { Attachments } from './messages.js';
+import { QuotaSummary } from './quota.js';
 import { useDictation, canDictate } from './voice.js';
 
 export function TargetButton({ value, onClick, big }) {
@@ -16,6 +20,49 @@ export function TargetButton({ value, onClick, big }) {
     <span class="tname">${info ? info.name : 'Choose a model'}</span>
     <${Icon} name="chevron-down" size=${14} style="color: var(--tx-3)" />
   </button>`;
+}
+
+// Keep the native selection (including Copy) until the user chooses to quote it.
+function QuoteSelection({ onQuote }) {
+  const [quote, setQuote] = useState(null);
+  useEffect(() => {
+    const update = () => {
+      const selection = window.getSelection();
+      if (!selection?.rangeCount || selection.isCollapsed) return setQuote(null);
+      const range = selection.getRangeAt(0);
+      const node = range.commonAncestorContainer;
+      const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      const block = element?.closest('.messages .msg-ai .msg-body > .prose .md, .messages .msg-ai .msg-body > .prose pre');
+      if (!block) return setQuote(null);
+      const text = selection.toString().trim();
+      if (!text) return setQuote(null);
+      const bounds = block.closest('.messages').getBoundingClientRect();
+      const rect = range.getBoundingClientRect();
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return setQuote(null);
+      const above = rect.top - 48;
+      const below = rect.bottom + 10;
+      const preferBelow = matchMedia('(pointer: coarse)').matches || above < bounds.top;
+      const y = preferBelow && below + 38 <= bounds.bottom ? below : Math.max(bounds.top, above);
+      setQuote({ text, x: rect.left + rect.width / 2, y });
+    };
+    const dismiss = (e) => { if (e.key === 'Escape') setQuote(null); };
+    document.addEventListener('selectionchange', update);
+    document.addEventListener('keydown', dismiss);
+    window.addEventListener('scroll', update, true);
+    window.addEventListener('resize', update);
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      document.removeEventListener('keydown', dismiss);
+      window.removeEventListener('scroll', update, true);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+  if (!quote) return null;
+  return html`<button type="button" class="btn btn-p quote-selection" lang="ru"
+    style=${{ left: `clamp(100px, ${quote.x}px, 100vw - 100px)`, top: quote.y }}
+    onPointerDown=${e => e.preventDefault()}
+    onClick=${() => { window.getSelection()?.removeAllRanges(); setQuote(null); onQuote(quote.text); }}>
+    Цитировать в чате</button>`;
 }
 
 export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAgentConfig, project, onProject, temporary, big = false, live }) {
@@ -56,6 +103,21 @@ export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAg
     };
   }, []);
   useEffect(() => { if (!chat) store.set({ draftText: text }); }, [text]);
+
+  function appendQuote(selected) {
+    const block = selected.split(/\r?\n/).map(line => '> ' + line).join('\n');
+    setText(current => {
+      const gap = !current || current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+      return current + gap + block + '\n\n';
+    });
+    area.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      const el = area.current;
+      if (!el) return;
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.scrollTop = el.scrollHeight;
+    });
+  }
 
   async function attachFiles(list) {
     for (const file of list) {
@@ -122,6 +184,7 @@ export function Composer({ chat, target, onTarget, cwd, onCwd, agentConfig, onAg
   return html`<div class=${cx('composer', big && 'big', dragging && 'dragging')}
     onDragOver=${(e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); setDragging(true); } }}
     onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }} onDrop=${onDrop}>
+    ${chat && html`<${QuoteSelection} onQuote=${appendQuote} />`}
     ${dragging && html`<div class="drop-hint"><${Icon} name="upload" size=${20} /><b>Drop files to attach</b><span>Up to ${config?.upload_mb || 25} MB each · images, PDFs, text and code</span></div>`}
     ${isAgent && html`<${AgentBar} chat=${chat} info=${info} cwd=${cwd} onCwd=${onCwd} live=${live} onPick=${pickTarget} draft=${agentConfig} onDraft=${onAgentConfig} />`}
     ${(files.length > 0 || busy.length > 0) && html`<div style="padding: 10px 12px 0"><${Attachments} files=${files} busy=${busy} onRemove=${(id) => setFiles(files.filter((f) => f.id !== id))} /></div>`}
@@ -198,14 +261,21 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
   const config = useStore((s) => s.config);
   const modeMenu = useToggle();
   const modelMenu = useToggle();
+  const providerMenu = useToggle();
   const [probing, setProbing] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   const agent = config?.agents.find((a) => a.id === info.agent?.id);
   const options = agentOptions(chat, live, agent, draft);
+  const provider = agent?.provider;
+  const currentProvider = provider?.providers.find((p) => p.id === provider.current);
   const modes = live?.modes || chat?.agent?.modes;
   const current = modes?.available.find((m) => m.id === modes.current);
   const folder = chat ? chat.cwd : cwd;
   const connected = !!(live?.running || chat?.agent?.connected);
   const running = !!live?.running;
+  const quota = agent?.quota ?? live?.quota ?? chat?.agent?.quota;
+  const quotaStale = agent?.quota != null ? !!agent.quotaStale
+    : live?.quota != null ? false : !!chat?.agent?.quotaStale;
   const status = live?.waiting ? ['var(--warn)', 'Waiting for you'] : running ? ['var(--ac-tx)', 'Working'] : connected ? ['var(--ok)', 'Connected'] : ['var(--tx-3)', chat ? 'Starts when you send' : 'Not started'];
   // LOCK_MODEL: the server sets the model, so there is nothing to choose here.
   const hasModel = !config?.lock_model && (options ? options.some((o) => o.category === 'model') : !chat && agent && agent.options == null);
@@ -227,11 +297,24 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
     if (chat) setConfig(chat.id, option, value);
     else onDraft?.({ ...(draft || {}), [option.id]: value });
   };
+  const chooseProvider = async (next) => {
+    if (!agent || next.id === provider?.current || switchingProvider) return;
+    setSwitchingProvider(true);
+    try { await switchAgentProvider(agent.id, next.id); }
+    catch (e) { toast(e.message); }
+    finally { setSwitchingProvider(false); }
+  };
   const pickFolder = () => store.set({ overlay: { type: 'files', mode: 'folder', start: cwd, onPick: onCwd, title: `Where should ${info.name} work?` } });
   return html`<div class="agent-bar">
     <button class="ab" onClick=${chat ? undefined : onPick} disabled=${!!chat} title=${chat ? info.name : 'Choose an agent'}>
       <${Logo} name=${agentLogo(agent)} size=${14} icon="agent" />${info.name}${!chat && html`<${Icon} name="chevron-down" size=${13} />`}
     </button>
+    ${provider?.providers.length > 0 && html`<${Icon} name="chevron-right" size=${12} style="color: var(--tx-3)" />
+      <button class=${cx('ab', providerMenu.open && 'on')} ref=${providerMenu.ref} aria-haspopup="menu"
+        aria-expanded=${providerMenu.open} onClick=${providerMenu.toggle} disabled=${switchingProvider || running}
+        title=${running ? 'Switch the provider after this reply' : 'Provider for new chats'}>
+        <${Icon} name="workflow" size=${14} />${switchingProvider ? 'Switching…' : currentProvider?.name || 'Provider'}<${Icon} name="chevron-down" size=${13} />
+      </button>`}
     ${hasModel && html`<${Icon} name="chevron-right" size=${12} style="color: var(--tx-3)" />
       <button class=${cx('ab', modelMenu.open && 'on')} ref=${modelMenu.ref} aria-haspopup="menu" aria-expanded=${modelMenu.open} onClick=${openModels}
         title=${running ? 'Change the model after this reply' : 'Model'} disabled=${running}>
@@ -244,8 +327,9 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
     ${modes && modes.available.length > 0 && html`<span class="vsep"></span><button class=${cx('ab', modeMenu.open && 'on')} ref=${modeMenu.ref} aria-haspopup="menu"
         aria-expanded=${modeMenu.open} onClick=${modeMenu.toggle}>
         <${Icon} name="shield" size=${14} />${current?.name || 'Mode'}<${Icon} name="chevron-down" size=${13} />
-      </button>`}
+    </button>`}
     <span style="flex: 1"></span>
+    <${QuotaSummary} quota=${quota} stale=${quotaStale} />
     <span class="agent-status"><span class="sdot" style=${`background: ${status[0]}`}></span>${status[1]}</span>
     ${modeMenu.open && html`<${Menu} anchor=${modeMenu.ref} onClose=${modeMenu.close} label="Agent mode" width=${330} up=${true}>
       <${MenuHead}>How much can it do alone?<//>
@@ -253,6 +337,14 @@ function AgentBar({ chat, info, cwd, onCwd, live, onPick, draft, onDraft }) {
         icon=${m.id === modes.current ? 'success' : 'waiting'} onClick=${() => setMode(chat.id, m.id)}>${m.name}<//>`)}
     <//>`}
     ${modelMenu.open && html`<${ModelMenu} anchor=${modelMenu.ref} onClose=${modelMenu.close} options=${options} probing=${probing} running=${running} onChoose=${choose} agent=${info.name} />`}
+    ${providerMenu.open && provider?.providers.length > 0 && html`<${Menu} anchor=${providerMenu.ref} onClose=${providerMenu.close} label="Provider" width=${300} up=${true}>
+      <${MenuHead}>Provider for new chats<//>
+      ${provider.providers.map((option) => html`<${MenuItem} key=${option.id} radio checked=${option.id === provider.current}
+        desc=${option.detail || undefined} disabled=${switchingProvider} onClick=${() => chooseProvider(option)}>${option.name}<//>`)}
+      <div style="padding: 8px 10px 4px; font-size: 12px; line-height: 1.45; color: var(--tx-3)">
+        Switching starts a new chat. Existing chats stay on their provider.
+      </div>
+    <//>`}
   </div>`;
 }
 
