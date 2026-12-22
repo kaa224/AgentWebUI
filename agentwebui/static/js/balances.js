@@ -8,8 +8,6 @@ const clock = (t) => new Date(t * 1000).toLocaleTimeString('ru', { hour: '2-digi
 function AccountValue({ id, row, loading }) {
   if (id === 'Token_Plan') return html`<a href="https://modelstudio.console.alibabacloud.com/ap-southeast-1/subscription/token-plan/personal/usage-detail"
     target="_blank" rel="noopener noreferrer">Расход ↗</a>`;
-  if (id === 'odirouter') return html`<a class="quota-value warn" href="https://odirouter.ai/" target="_blank" rel="noopener noreferrer"
-    title="OdiRouter объявил о прекращении обслуживания 25 декабря 2026 года">Закрытие 25.12.26 ↗</a>`;
   if (!row || row.status) return html`<span class="balance-note">${loading && !row ? '…' : errors[row?.status] || 'Нет данных'}</span>`;
   if (row.windows) return row.windows.map(({ minutes, left, reset }) => {
     const label = minutes % 1440 === 0 ? minutes / 1440 + 'д' : minutes % 60 === 0 ? minutes / 60 + 'ч' : minutes + 'м';
