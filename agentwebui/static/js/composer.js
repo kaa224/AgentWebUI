@@ -370,7 +370,7 @@ function ModelMenu({ anchor, onClose, options, probing, running, syncEffort, onC
   const toggles = shown.filter((o) => o.type === 'boolean');
   const needle = find.trim().toLowerCase();
   return html`<${Menu} anchor=${anchor} onClose=${onClose} label="Model" width=${340} up=${true} class="model-menu">
-    ${syncEffort ? html`<div class="mh">Effort applies to the next request and new Codex CLI runs.</div>`
+    ${syncEffort ? html`<div class="mh">Model and effort apply to the next request and new Codex CLI runs.</div>`
       : running && html`<div class="mh">Change the model after this reply</div>`}
     ${selects.map((option, si) => {
       const effort = syncEffort && option.id === 'reasoning_effort';
@@ -385,7 +385,7 @@ function ModelMenu({ anchor, onClose, options, probing, running, syncEffort, onC
           ${g.name && html`<div class="mh" style="padding-top: 4px">${g.name}</div>`}
           ${g.options.filter((c) => !needle || option.category !== 'model' || `${c.name} ${c.value}`.toLowerCase().includes(needle)).map((c) => html`<${MenuItem} key=${c.value}
             radio checked=${c.value === option.currentValue} desc=${c.description || undefined} disabled=${running && !effort}
-            onClick=${() => (effort || c.value !== option.currentValue) && onChoose(option, c.value)}>${c.name}<//>`)}
+            onClick=${() => (effort || (syncEffort && option.id === 'model') || c.value !== option.currentValue) && onChoose(option, c.value)}>${c.name}<//>`)}
         </div>`)}
       </div>`;
     })}

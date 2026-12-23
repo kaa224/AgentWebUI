@@ -341,12 +341,14 @@ export const choiceName = (option) => optionChoices(option).find((c) => c.value 
 // A send immediately after a menu click must wait for the server to accept the choice.
 let savingSelection;
 export async function selectCodex(agent, chatId, model, id, value) {
-  if (savingSelection) return;
   const path = chatId ? `/api/chats/${chatId}/config` : `/api/agents/${agent.id}/provider`;
   const body = { provider: agent.provider.current, model, id, value };
-  savingSelection = api(path, { method: 'POST', body });
+  // Serialize rapid clicks. Keep the model shown at click time for stale-model validation.
+  const save = () => api(path, { method: 'POST', body });
+  const pending = savingSelection ? savingSelection.then(save, save) : save();
+  savingSelection = pending;
   try {
-    const result = await savingSelection;
+    const result = await pending;
     const { config, chat } = store.get();
     const update = { config: { ...config, agents: config.agents.map((a) => (
       a.id === agent.id ? { ...a, options: result.options } : a)) } };
@@ -359,7 +361,7 @@ export async function selectCodex(agent, chatId, model, id, value) {
     store.set(update);
     toast(`Saved for the next request and Codex CLI · ${result.selection.reasoning_effort}`);
   } catch (e) { toast(e.message); }
-  finally { savingSelection = null; }
+  finally { if (savingSelection === pending) savingSelection = null; }
 }
 
 export async function setConfig(chatId, option, value) {
@@ -397,6 +399,7 @@ export async function loadAgentOptions(agentId, refresh = false) {
 }
 
 export async function switchAgentProvider(agentId, providerId) {
+  if (savingSelection) await savingSelection;
   const result = await api(`/api/agents/${agentId}/provider`, { method: 'POST', body: { provider: providerId } });
   local.set(`agentConfig:${agentId}`, null);
   await loadConfig();

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Select the persistent DEFAULT Codex provider for the codex1 CODEX_HOME.
+
+Single source of truth: the top-level `model`, `model_provider`, optional
+`model_catalog_json` and `service_tier` keys of $CODEX_HOME/config.toml.
+Interactive `codex`, AgentWebUI and DSH's `subagent_codex` all read that file;
+no CLI flag forces a provider, and `--profile <name>` stays an explicit,
+non-persistent override. Native OpenAI uses the CLI's built-in catalog, so it
+deliberately has no `model_catalog_json` key.
+
+Usage:
+    codex-provider current [--json]
+    codex-provider list
+    codex-provider set <deepseek|polza|openai|Token_Plan>
+                      [--model <slug>] [--dry-run]
+
+The rewrite is atomic (temp file in the same directory + os.replace) and keeps
+the file mode, all comments outside the managed keys and every TOML table.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+# provider name -> model / catalog / env key / endpoint
+PROVIDERS: dict[str, dict[str, str | None]] = {
+    "deepseek": {
+        "model": "deepseek-flash",
+        "catalog": "deepseek-models.json",
+        "env_key": "DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com",
+    },
+    "polza": {
+        "model": "deepseek/deepseek-v4.1-flash-1017",
+        "catalog": "polza-models.json",
+        "env_key": "POLZA_API_KEY",
+        "base_url": "https://polza.ai/api/v1",
+    },
+    "Token_Plan": {
+        "model": "auto",
+        "catalog": "token-plan-models.json",
+        "env_key": "TOKEN_PLAN_API_KEY",
+        "label": "Token Plan (Qwen)",
+        "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    },
+    "openai": {
+        "model": "gpt-6.3-astra",
+        "catalog": None,
+        "env_key": None,
+        "label": "OpenAI subscription",
+        "base_url": "ChatGPT subscription / native Codex",
+    },
+}
+
+MANAGED_KEYS = ("model", "model_provider", "model_catalog_json", "service_tier")
+ACTIVE_MARKER = "# >>> ACTIVE"
+# Qwen on Token Plan rejects OpenAI's priority hint; the other providers accept
+# it (DeepSeek simply ignores the unsupported hint, as the CLI reports).
+SERVICE_TIER = "priority"
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+
+
+def config_path(home: Path | None = None) -> Path:
+    return (home or codex_home()) / "config.toml"
+
+
+def read_config(path: Path) -> dict:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def catalog_models(path: Path) -> list[dict]:
+    """Return the model entries of a catalog, or [] when it is missing."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    return [m for m in models or [] if isinstance(m, dict) and m.get("slug")]
+
+
+def slugs(models: list[dict]) -> list[str]:
+    return [str(m["slug"]) for m in models]
+
+
+def split_head_tail(text: str) -> tuple[list[str], list[str]]:
+    """Split config text into top-level lines and the first TOML table body."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            return lines[:index], lines[index:]
+    return lines, []
+
+
+def service_tier_for(provider: str) -> str | None:
+    return None if provider == "Token_Plan" else SERVICE_TIER
+
+
+def render(
+    text: str,
+    provider: str,
+    model: str,
+    catalog: str | None,
+    service_tier: str | None,
+) -> str:
+    """Return config text with the managed top-level keys replaced.
+
+    The active triple is rewritten in place, and inside the
+    "# >>> ACTIVE" marker block when config.toml has one - so the commented
+    preset blocks and the markers keep their meaning after a switch, even if a
+    triple was uncommented outside the marker by hand. Commented alternatives
+    are never touched: they do not match an active (uncommented) key. Native
+    OpenAI has no custom catalog and Token Plan has no service-tier hint, so a
+    managed key that is not requested is removed.
+    """
+    head, tail = split_head_tail(text)
+    managed = [
+        f'model = "{model}"',
+        f'model_provider = "{provider}"',
+    ]
+    if catalog is not None:
+        managed.append(f'model_catalog_json = "{catalog}"')
+    if service_tier is not None:
+        managed.append(f'service_tier = "{service_tier}"')
+    kept: list[str] = []
+    insert_at: int | None = None
+    marker_at: int | None = None
+    for line in head:
+        stripped = line.lstrip()
+        key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+        if marker_at is None and stripped.startswith(ACTIVE_MARKER):
+            marker_at = len(kept)
+        if key in MANAGED_KEYS and not stripped.startswith("#"):
+            if insert_at is None:
+                insert_at = len(kept)
+            continue
+        kept.append(line)
+    if marker_at is not None:
+        insert_at = marker_at + 1
+    if insert_at is None:
+        while kept and not kept[-1].strip():
+            kept.pop()
+        body = kept + managed
+    else:
+        body = kept[:insert_at] + managed + kept[insert_at:]
+    lines = list(body)
+    if tail:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines.append("")
+        lines.extend(tail)
+    return "\n".join(lines) + "\n"
+
+
+def switch(
+    provider: str,
+    model: str | None = None,
+    home: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Atomically make `provider` the default; return the resulting selection."""
+    if provider not in PROVIDERS:
+        raise ValueError(
+            f"unknown provider {provider!r}; choose from {', '.join(sorted(PROVIDERS))}"
+        )
+    home = home or codex_home()
+    path = config_path(home)
+    spec = PROVIDERS[provider]
+    selected = model or spec["model"]
+    catalog_name = spec["catalog"]
+    catalog = str(home / catalog_name) if catalog_name else None
+    models = catalog_models(home / catalog_name) if catalog_name else []
+    if models and selected not in slugs(models):
+        raise ValueError(
+            f"model {selected!r} is not in {catalog_name}; "
+            f"available examples: {', '.join(slugs(models)[:5])}"
+        )
+    if not path.is_file():
+        raise ValueError(f"missing {path}")
+    tier = service_tier_for(provider)
+    new_text = render(path.read_text(encoding="utf-8"), provider, selected, catalog, tier)
+    parsed = tomllib.loads(new_text)  # fail before writing
+    expected_keys: list[tuple[str, str | None]] = [
+        ("model", selected),
+        ("model_provider", provider),
+    ]
+    if catalog is None:
+        if "model_catalog_json" in parsed:
+            raise RuntimeError("refusing to write: model_catalog_json must be absent")
+    else:
+        expected_keys.append(("model_catalog_json", catalog))
+    if tier is None:
+        if "service_tier" in parsed:
+            raise RuntimeError("refusing to write: service_tier must be absent for Token Plan")
+    else:
+        expected_keys.append(("service_tier", tier))
+    for key, expected in expected_keys:
+        if parsed.get(key) != expected:
+            raise RuntimeError(f"refusing to write: {key} did not round-trip")
+    if not dry_run:
+        descriptor, tmp_name = tempfile.mkstemp(prefix=".config.toml.", dir=str(path.parent))
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(new_text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, path.stat().st_mode & 0o777)
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    return {
+        "config": str(path),
+        "provider": provider,
+        "model": selected,
+        "catalog": catalog,
+        "service_tier": tier,
+        "applied": not dry_run,
+    }
+
+
+def current(home: Path | None = None) -> dict:
+    home = home or codex_home()
+    path = config_path(home)
+    config = read_config(path)
+    provider = config.get("model_provider")
+    model = config.get("model")
+    spec = PROVIDERS.get(str(provider), {})
+    catalog_value = config.get("model_catalog_json")
+    catalog_file = (
+        Path(catalog_value).name if isinstance(catalog_value, str) else spec.get("catalog")
+    )
+    models = catalog_models(home / catalog_file) if catalog_file else []
+    env_key = spec.get("env_key")
+    return {
+        "config": str(path),
+        "provider": provider,
+        "model": model,
+        "catalog": catalog_value,
+        "base_url": spec.get("base_url"),
+        "model_in_catalog": (model in slugs(models)) if models else None,
+        "env_key": env_key,
+        "env_key_present": bool(os.environ.get(env_key)) if env_key else None,
+        "service_tier": config.get("service_tier"),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="codex-provider",
+        description="Show or change the persistent default Codex provider "
+        "(top-level model/model_provider, optional model_catalog_json and "
+        "service_tier of $CODEX_HOME/config.toml).",
+    )
+    sub = parser.add_subparsers(dest="command")
+    show = sub.add_parser("current", help="print the active default provider")
+    show.add_argument("--json", action="store_true")
+    sub.add_parser("list", help="list selectable providers")
+    setter = sub.add_parser("set", help="atomically set the default provider")
+    setter.add_argument("provider", choices=sorted(PROVIDERS))
+    setter.add_argument("--model", default=None, help="override the catalog model slug")
+    setter.add_argument("--dry-run", action="store_true", help="render without writing")
+    args = parser.parse_args(argv)
+    if args.command in (None, "current"):
+        info = current()
+        if getattr(args, "json", False):
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(f"config    {info['config']}")
+            print(f"provider  {info['provider']}")
+            print(f"model     {info['model']}")
+            print(f"catalog   {info['catalog'] or '(built-in)'}")
+            if info["base_url"]:
+                print(f"base_url  {info['base_url']}")
+            print(f"tier      {info.get('service_tier') or '(default)'}")
+            if info["model_in_catalog"] is False:
+                print("warning   model is not listed in the catalog")
+            if info["env_key"]:
+                state = "present" if info["env_key_present"] else "MISSING"
+                print(f"key       ${info['env_key']} {state}")
+        return 0
+    if args.command == "list":
+        active = current()["provider"]
+        for name in sorted(PROVIDERS):
+            mark = "*" if name == active else " "
+            spec = PROVIDERS[name]
+            catalog = spec.get("catalog") or "(built-in)"
+            print(f"{mark} {name:<12} {spec['model']:<44} {catalog}")
+        return 0
+    try:
+        result = switch(args.provider, args.model, dry_run=args.dry_run)
+    except (ValueError, RuntimeError) as error:
+        print(f"codex-provider: {error}", file=sys.stderr)
+        return 2
+    verb = "would set" if args.dry_run else "set"
+    print(f"{verb} provider={result['provider']} model={result['model']}")
+    print(f"config    {result['config']}")
+    print(f"catalog   {result['catalog'] or '(built-in)'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
