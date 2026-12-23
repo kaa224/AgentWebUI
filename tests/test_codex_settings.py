@@ -5,7 +5,6 @@ import asyncio
 import sys
 import tomllib
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -39,11 +38,8 @@ async def setup(tmp_path, settings_for, client_for, monkeypatch):
 
     cli = SimpleNamespace(config_path=lambda: cfg, read_config=lambda p: tomllib.loads(p.read_text()),
                           PROVIDERS=providers, catalog_models=catalog, render=render, service_tier_for=lambda p: None)
-    writer = {"render_reasoning": lambda text, e: text.replace(
-        'model_reasoning_effort="' + tomllib.loads(text)["model_reasoning_effort"] + '"',
-        f'model_reasoning_effort="{e}"'), "write_config_atomic": Path.write_text}
     monkeypatch.setattr(codex_settings, "runpy", SimpleNamespace(
-        run_path=lambda p: writer if p == "api" else {"load_cli": lambda: cli}))
+        run_path=lambda p: {"load_cli": lambda: cli}))
     helper = tmp_path / "provider"
     helper.write_text(f"""#!{sys.executable}
 import json, tomllib
@@ -57,7 +53,7 @@ with open({str(cfg)!r}, 'rb') as f:
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "log"))
     base = settings_for(password="test")
     agent = replace(base.agents[0], id="codex", provider_command=(str(helper),))
-    settings = replace(base, agents=(agent,), codex_settings_api="api")
+    settings = replace(base, agents=(agent,), codex_settings_sync=True)
     client = await client_for(settings)
     assert (await client.post(PICKER, json=MEDIUM)).status == 401
     assert (await client.post("/api/login", json={"password": "test"})).status == 200
@@ -115,3 +111,20 @@ async def test_selection_during_reply_waits_for_next_prompt(setup, tmp_path):
     assert methods[-3:] == ["session/prompt", "session/set_config_option", "session/prompt"]
     assert (await client.post(url + "/config", json=dict(MEDIUM, value="high"))).status == 200
     assert tomllib.loads(cfg.read_text())["model_reasoning_effort"] == "high"
+
+async def test_model_picker_writes_cli_defaults_with_legacy_helper(setup, monkeypatch):
+    client, cfg = setup
+    cfg.chmod(0o600)
+    cli = client.app[CODEX].cli
+    render = cli.render
+    del cli.service_tier_for
+    cli.render = lambda *args: render(*args, None)
+    catalog = cli.catalog_models
+    cli.catalog_models = lambda path: []
+    monkeypatch.setattr(codex_settings, "bundled_models", lambda: catalog(cfg))
+    result = await client.post(PICKER, json=dict(MEDIUM, id="model", value="sonnet"))
+    assert result.status == 200
+    assert tomllib.loads(cfg.read_text()) == {
+        "model_provider": "openai", "model": "sonnet", "model_reasoning_effort": "medium",
+        "other": {"keep": True}}
+    assert cfg.stat().st_mode & 0o777 == 0o600

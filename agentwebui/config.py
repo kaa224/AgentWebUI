@@ -63,7 +63,7 @@ class Settings:
     files_roots: tuple[str, ...] = ()
     trust_proxy: bool = False
     notify_webhook: str = ""
-    codex_settings_api: str = ""
+    codex_settings_sync: bool = False
     codex_history: bool = False
     rich_replies: bool = True
     upload_mb: int = 25
@@ -170,7 +170,7 @@ def load(env_file: Path | None = None, environ: dict[str, str] | None = None) ->
         workspace=os.path.expanduser(workspace), agent_idle_minutes=idle,
         providers=tuple(providers), agents=tuple(agents), files_roots=roots,
         trust_proxy=_yes(env.get("TRUST_PROXY", "")), notify_webhook=env.get("NOTIFY_WEBHOOK", "").strip(),
-        codex_settings_api=env.get("CODEX_SETTINGS_API", "").strip(),
+        codex_settings_sync=_yes(env.get("CODEX_SETTINGS_SYNC", "")),
         codex_history=_yes(env.get("CODEX_HISTORY", "")),
         rich_replies=_yes(env.get("RICH_REPLIES", "true")), upload_mb=max(upload_mb, 1),
         brand_name=env.get("BRAND_NAME", "").strip()[:40] or "AgentWebUI", brand_logo=env.get("BRAND_LOGO", "").strip(),

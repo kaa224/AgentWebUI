@@ -74,11 +74,11 @@ def create_app(settings: Settings) -> web.Application:
     if settings.codex_history and settings.agent("codex"):
         app[HISTORY] = History(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), settings)
     app[STORE] = Store(settings.data_dir / "chats.db")
-    if settings.codex_settings_api:
+    if settings.codex_settings_sync:
         agent = settings.agent("codex")
         if not settings.password or not agent or len(agent.provider_command) != 1:
             raise ValueError("Codex settings sync requires authentication and a local provider helper")
-        app[CODEX] = CodexSettings(settings.codex_settings_api, agent.provider_command[0], app[STORE])
+        app[CODEX] = CodexSettings(agent.provider_command[0], app[STORE])
     app[TEMP] = Store(":memory:")  # temporary chats: never written to disk, gone on restart
     app[AGENTS] = Agents(settings.agents, settings.agent_idle_minutes)
     for process in app[AGENTS].processes.values():
